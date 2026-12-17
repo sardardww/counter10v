@@ -1,17 +1,27 @@
 // ============================================================================
 //  models.js - blocky cartoon fighters built from Three.js primitives
+//  Supports custom FFA skins AND distinct Counter-Terrorist (CT) / Terrorist (T) gear
 // ============================================================================
 import { mkBox, buildGunModel, WEAPON_ORDER, SKINS } from "./weapons.js";
 
-export function createPlayerModel(THREE, skinIdx, name, isBot) {
-  const skin = SKINS[skinIdx % SKINS.length];
+const TEAM_PALETTE = {
+  CT: { color: 0x2d7ef7, dark: 0x183c78, tag: "#62b0ff", helmet: true },
+  T:  { color: 0xe69524, dark: 0x7c4510, tag: "#ffb84d", helmet: false },
+};
+
+export function createPlayerModel(THREE, skinIdx, name, isBot, team = "") {
+  const baseSkin = SKINS[skinIdx % SKINS.length];
+  const tp = team && TEAM_PALETTE[team] ? TEAM_PALETTE[team] : null;
+  const skin = tp ? { color: tp.color, dark: tp.dark } : baseSkin;
+
   const root = new THREE.Group();
   const rig = new THREE.Group();   // rotated when dying
   root.add(rig);
   const body = new THREE.Group();  // lowered when crouching
   rig.add(body);
 
-  const pants = 0x3b3f48, boots = 0x22201c, face = 0xf0c090;
+  const pants = team === "CT" ? 0x233048 : team === "T" ? 0x4b4032 : 0x3b3f48;
+  const boots = 0x22201c, face = 0xf0c090;
 
   // legs (pivot at hip)
   const mkLeg = (x) => {
@@ -36,13 +46,14 @@ export function createPlayerModel(THREE, skinIdx, name, isBot) {
   const head = new THREE.Group();
   head.position.set(0, 1.6, 0);
   head.add(mkBox(THREE, 0.36, 0.36, 0.36, face, 0, 0, 0));
-  if (skinIdx % 2 === 0) {
-    head.add(mkBox(THREE, 0.42, 0.18, 0.42, skin.color, 0, 0.15, 0));          // helmet
+  const useHelmet = tp ? tp.helmet : (skinIdx % 2 === 0);
+  if (useHelmet) {
+    head.add(mkBox(THREE, 0.42, 0.18, 0.42, skin.color, 0, 0.15, 0));          // CT helmet
     head.add(mkBox(THREE, 0.42, 0.06, 0.42, skin.dark, 0, 0.06, 0));
     head.add(mkBox(THREE, 0.38, 0.1, 0.05, 0x15181d, 0, 0.0, -0.19));          // goggles
     head.add(mkBox(THREE, 0.32, 0.06, 0.02, 0x6fd3ff, 0, 0.0, -0.225, { noOutline: true }));
   } else {
-    head.add(mkBox(THREE, 0.42, 0.26, 0.42, skin.dark, 0, 0.1, 0));            // beanie + balaclava
+    head.add(mkBox(THREE, 0.42, 0.26, 0.42, skin.dark, 0, 0.1, 0));            // T beanie + balaclava
     head.add(mkBox(THREE, 0.39, 0.16, 0.39, 0x17171a, 0, -0.1, 0));
     head.add(mkBox(THREE, 0.3, 0.07, 0.03, face, 0, 0.0, -0.2, { noOutline: true })); // eye slit
     head.add(mkBox(THREE, 0.34, 0.05, 0.04, 0x111111, 0, 0.1, -0.2));
@@ -76,7 +87,7 @@ export function createPlayerModel(THREE, skinIdx, name, isBot) {
   // spawn-protection shield bubble
   const shield = new THREE.Mesh(
     new THREE.SphereGeometry(1.15, 14, 10),
-    new THREE.MeshBasicMaterial({ color: 0x55d8ff, transparent: true, opacity: 0.28, depthWrite: false, blending: THREE.AdditiveBlending })
+    new THREE.MeshBasicMaterial({ color: team === "T" ? 0xffaa33 : 0x55d8ff, transparent: true, opacity: 0.28, depthWrite: false, blending: THREE.AdditiveBlending })
   );
   shield.position.y = 0.9; shield.visible = false;
   root.add(shield);
@@ -86,16 +97,19 @@ export function createPlayerModel(THREE, skinIdx, name, isBot) {
   const ctx = cv.getContext("2d");
   const tagTex = new THREE.CanvasTexture(cv); tagTex.colorSpace = THREE.SRGBColorSpace;
   const tag = new THREE.Sprite(new THREE.SpriteMaterial({ map: tagTex, transparent: true, depthTest: false, depthWrite: false }));
-  tag.scale.set(1.7, 0.48, 1); tag.position.y = 2.35; tag.renderOrder = 20; tag.visible = false;
+  tag.scale.set(1.75, 0.49, 1); tag.position.y = 2.38; tag.renderOrder = 20; tag.visible = false;
   root.add(tag);
   let lastHp = -1;
-  const label = (isBot ? "[BOT] " : "") + name;
+  const prefix = team ? `[${team}] ` : (isBot ? "[BOT] " : "");
+  const label = prefix + name;
+  const nameColor = tp ? tp.tag : "#" + skin.color.toString(16).padStart(6, "0");
+
   function drawTag(hp) {
     lastHp = hp;
     ctx.clearRect(0, 0, 256, 72);
-    ctx.font = "bold 28px 'Courier New', monospace"; ctx.textAlign = "center";
+    ctx.font = "bold 26px 'Courier New', monospace"; ctx.textAlign = "center";
     ctx.lineWidth = 6; ctx.strokeStyle = "#000"; ctx.strokeText(label, 128, 30);
-    ctx.fillStyle = "#" + skin.color.toString(16).padStart(6, "0"); ctx.fillText(label, 128, 30);
+    ctx.fillStyle = nameColor; ctx.fillText(label, 128, 30);
     ctx.fillStyle = "#000"; ctx.fillRect(28, 44, 200, 18);
     ctx.fillStyle = hp > 50 ? "#4be04b" : hp > 25 ? "#ffd23a" : "#ff3b30";
     ctx.fillRect(31, 47, Math.max(0, 194 * hp / 100), 12);
@@ -107,7 +121,7 @@ export function createPlayerModel(THREE, skinIdx, name, isBot) {
   const tmpV = new THREE.Vector3();
 
   const api = {
-    root, tag, name,
+    root, tag, name, team,
     setWeapon(id) {
       if (st.curGun === id) return;
       if (st.curGun) guns[st.curGun].group.visible = false;
@@ -115,7 +129,6 @@ export function createPlayerModel(THREE, skinIdx, name, isBot) {
     },
     setHp(hp) { if (hp !== lastHp) drawTag(hp); },
     update(dt, o) {
-      // o: {speed, crouch, alive, pitch, prot, sneak}
       st.phase += dt * Math.min(o.speed, 9) * 1.5;
       const k = Math.min(1, o.speed / 5);
       const sw = Math.sin(st.phase) * 0.85 * k;
@@ -128,7 +141,6 @@ export function createPlayerModel(THREE, skinIdx, name, isBot) {
       upper.rotation.x = o.pitch * 0.9;
       body.position.z = 0;
       upper.position.y = 1.38;
-      // death: cartoon fall-over
       if (!o.alive) st.fall = Math.min(1, st.fall + dt / 0.55);
       else st.fall = Math.max(0, st.fall - dt / 0.15);
       const e = st.fall < 1 ? 1 - Math.pow(1 - st.fall, 3) : 1;

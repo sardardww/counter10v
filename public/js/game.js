@@ -119,9 +119,10 @@ resize();
 //  state
 // ----------------------------------------------------------------------------
 const S = {
-  playing: false, joined: false, paused: false, myId: 0, roster: new Map(), clockOff: 0, clockInit: false,
+  playing: false, joined: false, paused: false, myId: 0, mode: "bots", team: "", tdm: null, tdmRecvAt: 0,
+  teamModalOpen: false, roster: new Map(), clockOff: 0, clockInit: false,
   kills: 0, deaths: 0, multi: 0, lastKillT: 0, hsStreak: 0, chatOpen: false, ping: 0, lastSnapFlags: 0,
-  sbShown: false, lastPopT: 0, lobbyInfo: { humans: 0, bots: 0, top: [] },
+  sbShown: false, lastPopT: 0, lobbyInfo: { humans: 0, bots: 0, top: [], modes: null },
 };
 const P = {
   x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, yaw: 0, pitch: 0, onGround: true, h: 1.8, crouchT: 0, alive: false, hp: 100, armor: 100,
@@ -157,6 +158,46 @@ function rankBadge(i, size = 26) {
 const nickInput = $("nick");
 nickInput.value = settings.name || "";
 let selSkin = settings.skin | 0;
+let selMode = settings.mode || "bots";
+let selTeam = settings.team === "T" ? "T" : "CT";
+
+function fmtTime(ms) {
+  const sec = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+}
+
+function updateModeUI() {
+  document.querySelectorAll("#modePicker .mode-btn").forEach((b) => {
+    b.classList.toggle("sel", b.dataset.mode === selMode);
+  });
+  const isTdm = selMode === "tdm";
+  $("teamPicker").classList.toggle("hidden", !isTdm);
+  $("skins").classList.toggle("hidden", isTdm);
+  $("skinLbl").innerHTML = isTdm
+    ? `SIDE GEAR: <b>${selTeam === "CT" ? "Counter-Terrorist" : "Terrorist"}</b>`
+    : `OUTFIT: <b id="skinName">${SKINS[selSkin].name}</b>`;
+  $("teamBtnCT").classList.toggle("sel", selTeam === "CT");
+  $("teamBtnT").classList.toggle("sel", selTeam === "T");
+  rebuildPreview();
+}
+
+document.querySelectorAll("#modePicker .mode-btn").forEach((b) => {
+  b.addEventListener("click", () => {
+    selMode = b.dataset.mode;
+    settings.mode = selMode; saveSettings();
+    audio.init(); audio.uiClick();
+    updateModeUI();
+  });
+});
+$("teamBtnCT").addEventListener("click", () => {
+  selTeam = "CT"; settings.team = "CT"; saveSettings();
+  audio.init(); audio.uiClick(); updateModeUI();
+});
+$("teamBtnT").addEventListener("click", () => {
+  selTeam = "T"; settings.team = "T"; saveSettings();
+  audio.init(); audio.uiClick(); updateModeUI();
+});
 
 function buildSkins() {
   const box = $("skins");
@@ -165,10 +206,11 @@ function buildSkins() {
     const b = document.createElement("button");
     b.className = "swatch" + (i === selSkin ? " sel" : "");
     b.style.background = hex(s.color); b.title = s.name;
-    b.addEventListener("click", () => { selSkin = i; settings.skin = i; saveSettings(); audio.init(); audio.uiClick(); buildSkins(); rebuildPreview(); });
+    b.addEventListener("click", () => { selSkin = i; settings.skin = i; saveSettings(); audio.init(); audio.uiClick(); buildSkins(); updateModeUI(); });
     box.appendChild(b);
   });
-  $("skinName").textContent = SKINS[selSkin].name;
+  const sn = $("skinName");
+  if (sn) sn.textContent = SKINS[selSkin].name;
 }
 
 // live skin preview (own tiny renderer)
@@ -183,13 +225,18 @@ prevCam.position.set(0, 1.25, 5.2); prevCam.lookAt(0, 0.95, 0);
 let prevModel = null;
 function rebuildPreview() {
   if (prevModel) { prevScene.remove(prevModel.root); prevModel.dispose(); }
-  prevModel = createPlayerModel(THREE, selSkin, "", false);
+  prevModel = createPlayerModel(THREE, selSkin, "", false, selMode === "tdm" ? selTeam : "");
   prevModel.tag.visible = false;
-  prevModel.setWeapon("ak47");
+  prevModel.setWeapon(selMode === "tdm" && selTeam === "CT" ? "m4a1" : "ak47");
   prevScene.add(prevModel.root);
 }
 buildSkins();
-rebuildPreview();
+updateModeUI();
+
+function renderTeamRows(el, list) {
+  if (!list || !list.length) { el.innerHTML = '<div class="tp-empty">No players yet</div>'; return; }
+  el.innerHTML = list.map((p) => `<div class="tp-row"><span>${esc(p.n)}</span><span class="tp-kd">${p.k}/${p.d}</span></div>`).join("");
+}
 
 function renderLeaderboard(top) {
   const body = $("lbBody");
@@ -203,7 +250,19 @@ async function pollLobby() {
     const r = await fetch("/api/lobby", { cache: "no-store" });
     const d = await r.json();
     S.lobbyInfo = d;
-    $("online").innerHTML = `<span class="dot"></span> Online: <b>${d.humans}</b> Player${d.humans === 1 ? "" : "s"} + <b>${d.bots}</b> Bot${d.bots === 1 ? "" : "s"}`;
+    $("online").innerHTML = `<span class="dot"></span> Total Online: <b>${d.humans}</b> Player${d.humans === 1 ? "" : "s"}`;
+    if (d.modes) {
+      $("modeBotsCnt").textContent = `${d.modes.bots.humans}P + ${d.modes.bots.bots} Easy Bots`;
+      $("modeTdmCnt").textContent = `${d.modes.tdm.humans} online • CT vs T`;
+      $("modeFfaCnt").textContent = `${d.modes.ffa.humans} online • PvP only`;
+      const td = d.modes.tdm;
+      $("lobbyCTCount").textContent = String((td.CT || []).length);
+      $("lobbyTCount").textContent = String((td.T || []).length);
+      renderTeamRows($("lobbyCTList"), td.CT || []);
+      renderTeamRows($("lobbyTList"), td.T || []);
+      const sc = td.score || { CT: 0, T: 0 };
+      $("lobbyTdmScore").textContent = `CT ${sc.CT} - ${sc.T} T • ${fmtTime(td.remMs ?? 600000)}`;
+    }
     renderLeaderboard(d.top || []);
   } catch (e) {
     $("online").textContent = "Server unreachable - retrying...";
@@ -271,9 +330,11 @@ function connect(name) {
   if (socket) { socket.connect(); return; }
   socket = io({ transports: ["websocket", "polling"], reconnectionDelay: 500 });
   socket.on("connect", () => {
-    socket.emit("join", { name, skin: selSkin }, (r) => {
+    socket.emit("join", { name, skin: selSkin, mode: selMode, team: selTeam }, (r) => {
       S.myId = r.id; S.joined = true;
+      S.mode = r.mode || selMode; S.team = r.team || "";
       S.clockOff = Date.now() - r.t; S.clockInit = false;
+      if (r.tdm) onTdm(r.tdm);
       setRoster(r.roster);
       applySpawn(r.you);
       enterGame();
@@ -296,6 +357,7 @@ function connect(name) {
   socket.on("ammo", (d) => { if (P.ammo[d.w]) { P.ammo[d.w].mag = d.mag; P.ammo[d.w].res = d.res; if (d.w === P.wep && P.reloading && d.mag > 0) { /* server finished */ } } });
   socket.on("corr", (d) => { P.x = d.x; P.y = d.y; P.z = d.z; P.vx = P.vz = 0; });
   socket.on("chat", onChat);
+  socket.on("tdm", onTdm);
   socket.on("reloading", (d) => { const r = remotes.get(d.id); if (r) { const sp = spatialFor(r.pos.x, r.pos.y, r.pos.z); if (sp.vol > 0.05) audio.click(0.35 * sp.vol, 0, 1000); } });
   setInterval(() => {
     if (!socket || !socket.connected) return;
@@ -305,17 +367,92 @@ function connect(name) {
 }
 
 function setRoster(list) {
-  const old = S.roster;
   S.roster = new Map(list.map((r) => [r.id, r]));
   for (const [id, r] of remotes) {
     const info = S.roster.get(id);
-    if (info && info.s !== r.skin) removeRemote(id);
+    if (!info || info.s !== r.skin || (info.t || "") !== (r.team || "")) removeRemote(id);
   }
-  void old;
   if (S.sbShown) renderScoreboard();
+  if (S.teamModalOpen) renderTeamModal();
   const me = S.roster.get(S.myId);
-  if (me) { S.kills = me.k; S.deaths = me.d; }
+  if (me) { S.kills = me.k; S.deaths = me.d; if (me.t) S.team = me.t; }
 }
+
+function onTdm(d) {
+  S.tdm = d;
+  S.tdmRecvAt = performance.now();
+  updateTdmHud();
+}
+
+function updateTdmHud() {
+  if (S.mode !== "tdm" || !S.tdm) return;
+  const elapsed = performance.now() - S.tdmRecvAt;
+  const rem = Math.max(0, (S.tdm.remMs || 0) - elapsed);
+  const sc = S.tdm.score || { CT: 0, T: 0 };
+  setText("tdmCTScore", String(sc.CT));
+  setText("tdmTScore", String(sc.T));
+  const tStr = fmtTime(rem);
+  setText("tdmTimer", tStr);
+  $("tdmTimer").classList.toggle("low", S.tdm.phase === "live" && rem < 30000);
+  setText("tdmMeta", S.tdm.phase === "ended" ? "MATCH OVER" : `FIRST TO ${S.tdm.limit || 50}`);
+
+  const endEl = $("tdmEnd");
+  if (S.tdm.phase === "ended") {
+    endEl.classList.remove("hidden", "ct", "t");
+    if (S.tdm.winner === "CT") endEl.classList.add("ct");
+    else if (S.tdm.winner === "T") endEl.classList.add("t");
+    $("tdmEndTitle").textContent = S.tdm.winner === "CT" ? "COUNTER-TERRORISTS WIN!"
+      : S.tdm.winner === "T" ? "TERRORISTS WIN!" : "MATCH DRAW!";
+    $("tdmEndScore").textContent = `CT ${sc.CT}  -  ${sc.T} T`;
+    $("tdmEndMvp").textContent = S.tdm.mvp ? `MVP: ${S.tdm.mvp}` : "";
+    $("tdmEndNext").textContent = `Next match starting in ${Math.max(1, Math.ceil(rem / 1000))}s...`;
+  } else {
+    endEl.classList.add("hidden");
+  }
+}
+
+function renderTeamModal() {
+  const ct = [], tt = [];
+  for (const r of S.roster.values()) {
+    if (r.t === "CT") ct.push(r);
+    else tt.push(r);
+  }
+  $("tmCTCount").textContent = String(ct.length);
+  $("tmTCount").textContent = String(tt.length);
+  renderTeamRows($("tmCTList"), ct);
+  renderTeamRows($("tmTList"), tt);
+  $("tmPickCT").classList.toggle("sel", S.team === "CT");
+  $("tmPickT").classList.toggle("sel", S.team === "T");
+}
+function openTeamModal() {
+  if (S.mode !== "tdm") return;
+  S.teamModalOpen = true;
+  if (document.pointerLockElement === canvas && document.exitPointerLock) document.exitPointerLock();
+  $("pause").classList.add("hidden");
+  renderTeamModal();
+  $("teamModal").classList.remove("hidden");
+}
+function closeTeamModal(resume) {
+  S.teamModalOpen = false;
+  $("teamModal").classList.add("hidden");
+  if (resume) requestLock();
+}
+function switchTeamTo(team) {
+  audio.uiClick();
+  if (!socket || S.mode !== "tdm") { closeTeamModal(true); return; }
+  socket.emit("switchTeam", { team }, (res) => {
+    if (res && res.team) {
+      S.team = res.team;
+      const vmSkin = S.team === "CT" ? 1 : 0;
+      if (viewSkin !== vmSkin) { makeViewModel(vmSkin); setWeapon(P.wep, true); viewModel.setVisible(true); }
+    }
+    closeTeamModal(true);
+  });
+}
+$("btnSwitchTeam").addEventListener("click", () => { audio.uiClick(); openTeamModal(); });
+$("tmPickCT").addEventListener("click", () => switchTeamTo("CT"));
+$("tmPickT").addEventListener("click", () => switchTeamTo("T"));
+$("btnTmClose").addEventListener("click", () => { audio.uiClick(); closeTeamModal(true); });
 
 function applySpawn(d) {
   P.x = d.x; P.y = d.y; P.z = d.z; P.vx = P.vy = P.vz = 0; P.yaw = d.yaw; P.pitch = 0;
@@ -336,11 +473,20 @@ function onSpawnEvt(d) {
 }
 
 function enterGame() {
-  if (viewSkin !== selSkin) { makeViewModel(selSkin); setWeapon(P.wep, true); viewModel.setVisible(true); }
+  const targetSkin = S.mode === "tdm" ? (S.team === "CT" ? 1 : 0) : selSkin;
+  if (viewSkin !== targetSkin) { makeViewModel(targetSkin); setWeapon(P.wep, true); viewModel.setVisible(true); }
   S.playing = true;
   $("lobby").classList.add("hidden");
   $("hud").classList.remove("hidden");
+  $("tdmHud").classList.toggle("hidden", S.mode !== "tdm");
+  $("btnSwitchTeam").classList.toggle("hidden", S.mode !== "tdm");
+  $("pauseDesc").textContent = S.mode === "bots"
+    ? "The match keeps running - bots are still roaming the map!"
+    : S.mode === "tdm"
+      ? "Terror vs Counter-Terror keeps running! Press M to switch teams."
+      : "The PvP match keeps running while paused.";
   $("btnPlay").disabled = false; $("btnPlay").textContent = "ENTER MATCH";
+  if (S.mode === "tdm") updateTdmHud();
   requestLock();
 }
 
@@ -352,11 +498,11 @@ function requestLock() {
 document.addEventListener("pointerlockchange", () => {
   const locked = document.pointerLockElement === canvas;
   if (!S.playing) return;
-  if (locked) { S.paused = false; $("pause").classList.add("hidden"); closeSettings(); }
+  if (locked) { S.paused = false; $("pause").classList.add("hidden"); closeSettings(); closeTeamModal(false); }
   else {
     S.paused = true; keys.clear(); mouseDown = false; latch = false;
     if (S.chatOpen) closeChat(false);
-    $("pause").classList.remove("hidden");
+    if (!S.teamModalOpen) $("pause").classList.remove("hidden");
   }
 });
 $("btnResume").addEventListener("click", () => { audio.init(); audio.uiClick(); requestLock(); });
@@ -387,9 +533,10 @@ function onSnap(m) {
 }
 
 function createRemote(id, info) {
-  const model = createPlayerModel(THREE, info.s, info.n, !!info.b);
+  const team = info.t || "";
+  const model = createPlayerModel(THREE, info.s, info.n, !!info.b, team);
   scene.add(model.root);
-  const r = { id, model, skin: info.s, buf: [], pos: new THREE.Vector3(), yaw: 0, pitch: 0, alive: true, crouch: false, prot: false, speed: 0, hp: 100, wep: "ak47", stepDist: 0, lastShotAt: 0, init: false };
+  const r = { id, model, skin: info.s, team, buf: [], pos: new THREE.Vector3(), yaw: 0, pitch: 0, alive: true, crouch: false, prot: false, speed: 0, hp: 100, wep: "ak47", stepDist: 0, lastShotAt: 0, init: false };
   remotes.set(id, r);
   return r;
 }
@@ -549,8 +696,9 @@ function onChat(m) {
   const log = $("chatLog");
   const d = document.createElement("div");
   d.className = "msg" + (m.sys ? " sys" : "");
-  const col = m.sys ? "#9be1ff" : hex(SKINS[(m.s | 0) % 6].color);
-  d.innerHTML = m.sys ? `<i>${esc(m.m)}</i>` : `<b style="color:${col}">${esc(m.n)}</b>: ${esc(m.m)}`;
+  const col = m.sys ? "#9be1ff" : m.t === "CT" ? "#6fc0ff" : m.t === "T" ? "#ffc14d" : hex(SKINS[(m.s | 0) % 6].color);
+  const tTag = m.t ? `[${m.t}] ` : "";
+  d.innerHTML = m.sys ? `<i>${esc(m.m)}</i>` : `<b style="color:${col}">${tTag}${esc(m.n)}</b>: ${esc(m.m)}`;
   log.appendChild(d);
   while (log.children.length > 40) log.removeChild(log.firstChild);
   log.scrollTop = log.scrollHeight;
@@ -586,8 +734,10 @@ function addKillfeed(m) {
   const mineK = m.k === S.myId, mineV = m.v === S.myId;
   const d = document.createElement("div");
   d.className = "kf" + (mineK || mineV ? " me" : "");
-  const kn = m.k ? `<span class="kn ${mineK ? "self" : ""}">${esc(m.kn)}</span>` : "";
-  d.innerHTML = `${kn}${WEAPON_ICONS[m.w] || ""}${m.hs && m.k ? HEADSHOT_ICON : ""}<span class="vn ${mineV ? "self" : ""}">${esc(m.vn)}</span>`;
+  const kCls = (mineK ? "self " : "") + (m.kt ? m.kt.toLowerCase() : "");
+  const vCls = (mineV ? "self " : "") + (m.vt ? m.vt.toLowerCase() : "");
+  const kn = m.k ? `<span class="kn ${kCls}">${esc(m.kn)}</span>` : "";
+  d.innerHTML = `${kn}${WEAPON_ICONS[m.w] || ""}${m.hs && m.k ? HEADSHOT_ICON : ""}<span class="vn ${vCls}">${esc(m.vn)}</span>`;
   kf.appendChild(d);
   while (kf.children.length > 5) kf.removeChild(kf.firstChild);
   setTimeout(() => d.classList.add("fade"), 5200);
@@ -608,16 +758,34 @@ function showHitmarker(kind) {
 // ----------------------------------------------------------------------------
 //  scoreboard
 // ----------------------------------------------------------------------------
+function sbRowHtml(r) {
+  const kd = r.d ? (r.k / r.d).toFixed(2) : r.k.toFixed(2);
+  const me = r.id === S.myId;
+  const ping = r.b ? "BOT" : (me ? S.ping : r.ping) + " ms";
+  const dot = r.t === "CT" ? "#5bb2ff" : r.t === "T" ? "#ffb833" : hex(SKINS[r.s % 6].color);
+  return `<tr class="${me ? "me" : ""}"><td>${rankBadge(rankIndex(r.elo), 20)}</td><td class="nm"><i style="background:${dot}"></i>${r.b ? '<span class="bot">[BOT]</span> ' : ""}${esc(r.n)}</td><td>${r.k}</td><td>${r.d}</td><td>${kd}</td><td>${r.elo}</td><td>${ping}</td></tr>`;
+}
 function renderScoreboard() {
   const list = [...S.roster.values()].sort((a, b) => b.k - a.k || a.d - b.d || b.elo - a.elo);
-  $("sbBody").innerHTML = list.map((r) => {
-    const kd = r.d ? (r.k / r.d).toFixed(2) : r.k.toFixed(2);
-    const me = r.id === S.myId;
-    const ping = r.b ? "BOT" : (me ? S.ping : r.ping) + " ms";
-    return `<tr class="${me ? "me" : ""}"><td>${rankBadge(rankIndex(r.elo), 20)}</td><td class="nm"><i style="background:${hex(SKINS[r.s % 6].color)}"></i>${r.b ? '<span class="bot">[BOT]</span> ' : ""}${esc(r.n)}</td><td>${r.k}</td><td>${r.d}</td><td>${kd}</td><td>${r.elo}</td><td>${ping}</td></tr>`;
-  }).join("");
-  const humans = list.filter((r) => !r.b).length;
-  $("sbInfo").textContent = `${humans} player${humans === 1 ? "" : "s"} + ${list.length - humans} bot${list.length - humans === 1 ? "" : "s"}  •  Free-For-All`;
+  const wrap = $("sbWrap");
+  if (S.mode === "tdm") {
+    const ct = list.filter((r) => r.t === "CT");
+    const tt = list.filter((r) => r.t === "T");
+    const sc = (S.tdm && S.tdm.score) || { CT: 0, T: 0 };
+    const hdr = `<thead><tr><th>Rank</th><th>Player</th><th>K</th><th>D</th><th>K/D</th><th>ELO</th><th>Ping</th></tr></thead>`;
+    wrap.innerHTML = `<div class="sb-split">
+      <div class="sb-team ct"><h4><span>COUNTER-TERRORISTS (${ct.length})</span><span>${sc.CT}</span></h4><table>${hdr}<tbody>${ct.map(sbRowHtml).join("") || '<tr><td colspan="7" class="empty">Empty</td></tr>'}</tbody></table></div>
+      <div class="sb-team t"><h4><span>TERRORISTS (${tt.length})</span><span>${sc.T}</span></h4><table>${hdr}<tbody>${tt.map(sbRowHtml).join("") || '<tr><td colspan="7" class="empty">Empty</td></tr>'}</tbody></table></div>
+    </div>`;
+    $("sbInfo").textContent = `${list.length} player${list.length === 1 ? "" : "s"}  •  Terror vs Counter-Terror  •  First to ${(S.tdm && S.tdm.limit) || 50}`;
+  } else {
+    wrap.innerHTML = `<table><thead><tr><th>Rank</th><th>Player</th><th>Kills</th><th>Deaths</th><th>K/D</th><th>ELO</th><th>Ping</th></tr></thead><tbody id="sbBody">${list.map(sbRowHtml).join("")}</tbody></table>`;
+    const humans = list.filter((r) => !r.b).length;
+    const bots = list.length - humans;
+    $("sbInfo").textContent = S.mode === "bots"
+      ? `${humans} player${humans === 1 ? "" : "s"} + ${bots} easy bot${bots === 1 ? "" : "s"}  •  With Bots`
+      : `${humans} player${humans === 1 ? "" : "s"}  •  All For Themselves (PvP)`;
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -660,6 +828,7 @@ function curSpread() {
 const camRight = new THREE.Vector3(), camUp = new THREE.Vector3(), camFwd = new THREE.Vector3();
 function tryFire(now) {
   if (!P.alive || S.paused || P.reloading) return false;
+  if (S.mode === "tdm" && S.tdm && S.tdm.phase === "ended") return false;
   const w = WEAPONS[P.wep];
   if (now < P.nextFire) return false;
   if (w.melee) { doMelee("slash", now); return true; }
@@ -731,6 +900,7 @@ window.addEventListener("keydown", (e) => {
   if (e.code.startsWith("Digit")) { const n = parseInt(e.code.slice(5), 10); if (n >= 1 && n <= 5 && P.alive) setWeapon(WEAPON_ORDER[n - 1]); }
   if (e.code === "KeyR" && P.alive) startReload();
   if (e.code === "KeyQ" && P.alive) setWeapon(P.prevWep);
+  if (e.code === "KeyM" && S.mode === "tdm") { e.preventDefault(); openTeamModal(); }
   if (e.code === "ControlLeft" || e.code === "ControlRight") e.preventDefault();
 });
 window.addEventListener("keyup", (e) => {
@@ -933,10 +1103,12 @@ function drawRadar() {
     const rx = dx * cs - dz * sn, rz = dx * sn + dz * cs;
     const sx = cx0 + rx * scale, sy = cy0 + rz * scale;
     if (Math.hypot(rx, rz) * scale > W / 2 - 6) continue;
+    const isMate = S.mode === "tdm" && S.team && r.team === S.team;
     const fired = now - r.lastShotAt < 1400;
-    if (!fired) continue;
-    rctx.fillStyle = "#ff3b30"; rctx.strokeStyle = "#000"; rctx.lineWidth = 1.5;
-    rctx.beginPath(); rctx.arc(sx, sy, 4.2, 0, 6.2832); rctx.fill(); rctx.stroke();
+    if (!isMate && !fired) continue;
+    rctx.fillStyle = isMate ? (S.team === "CT" ? "#4da6ff" : "#ffb833") : "#ff3b30";
+    rctx.strokeStyle = "#000"; rctx.lineWidth = 1.5;
+    rctx.beginPath(); rctx.arc(sx, sy, isMate ? 4.4 : 4.2, 0, 6.2832); rctx.fill(); rctx.stroke();
   }
   // facing cone + me
   const g = rctx.createRadialGradient(cx0, cy0, 0, cx0, cy0, 46);
@@ -971,7 +1143,9 @@ function updateNameTags() {
     if (r.alive && P.alive) {
       const dx = r.pos.x - camera.position.x, dy = r.pos.y + 1.6 - camera.position.y, dz = r.pos.z - camera.position.z;
       const d = Math.hypot(dx, dy, dz);
-      if (d < 90 && (dx * _fwd.x + dy * _fwd.y + dz * _fwd.z) / d > (scoped ? 0.9995 : 0.975)) {
+      const isMate = S.mode === "tdm" && S.team && r.team === S.team;
+      const cone = isMate ? 0.88 : (scoped ? 0.9995 : 0.975);
+      if (d < 90 && (dx * _fwd.x + dy * _fwd.y + dz * _fwd.z) / d > cone) {
         show = MAP.lineOfSight(camera.position.x, camera.position.y, camera.position.z, r.pos.x, r.pos.y + 1.5, r.pos.z);
       }
     }
@@ -1003,7 +1177,9 @@ function frame(nowMs) {
     updateCrosshair();
     drawRadar();
     $("prot").classList.toggle("hidden", !(P.prot && P.alive));
-    if (S.sbShown && (frameCount++ % 30 === 0)) renderScoreboard();
+    frameCount++;
+    if (S.mode === "tdm" && (frameCount % 12 === 0)) updateTdmHud();
+    if (S.sbShown && (frameCount % 30 === 0)) renderScoreboard();
     // shadow light follows the player
     sun.position.set(P.x + sunDirV.x * 120, sunDirV.y * 120, P.z + sunDirV.z * 120);
     sun.target.position.set(P.x, 0, P.z);

@@ -1,12 +1,12 @@
 // ============================================================================
 //  server.js  -  DUST 1.6 ARENA multiplayer engine
-//  * Socket.io live shared FFA room (20Hz snapshots, server-authoritative combat)
-//  * Smart AI bots (waypoint graph + line of sight + strafing + reaction time)
+//  * 3 Game Modes on Dust 2:
+//      1) "bots" : FFA with easier AI bots (bots ONLY spawn in this mode)
+//      2) "tdm"  : Terrorists vs Counter-Terrorists (CS-style timer, first to 50,
+//                  live team picker, match end banner & auto-restart, no bots)
+//      3) "ffa"  : All For Themselves PvP (no bots)
+//  * 20Hz snapshots, server-authoritative hitscan & lag compensation
 //  * ELO ranking with atomic JSON persistence (data/leaderboard.json)
-//
-//  Run standalone :  node server.js           (Express + Socket.io, PORT env)
-//  Or attached to another HTTP server (used by the Next.js host in this
-//  workspace):  require("./server.js").attach(httpServer)
 // ============================================================================
 "use strict";
 
@@ -18,11 +18,16 @@ const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, "data");
 const LB_FILE = path.join(DATA_DIR, "leaderboard.json");
 
-const TICK_MS = 50;           // 20Hz
-const MIN_PLAYERS = 6;
+const TICK_MS = 50;             // 20Hz
+const MIN_BOT_PLAYERS = 6;      // only used in "bots" mode
 const RESPAWN_MS = 2500;
 const PROTECT_MS = 2000;
 
+const TDM_MATCH_MS = 10 * 60 * 1000; // 10:00 match timer
+const TDM_SCORE_LIMIT = 50;          // first to 50 kills wins
+const TDM_INTERMISSION_MS = 6500;    // 6.5s victory screen before next match
+
+const MODES = ["bots", "tdm", "ffa"];
 const BOT_NAMES = ["Sandstorm", "Rusty", "Nomad", "Scorpion", "Dune", "Mirage", "Tuco", "Cactus", "Bedouin", "Camel", "Oasis", "Pharaoh"];
 const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife"];
 
@@ -60,7 +65,7 @@ function flushLeaderboard() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     const tmp = LB_FILE + "." + process.pid + ".tmp";
     fs.writeFileSync(tmp, JSON.stringify(lb));
-    fs.renameSync(tmp, LB_FILE); // atomic replace
+    fs.renameSync(tmp, LB_FILE);
   } catch (e) {
     console.error("[lb] save failed:", e.message);
   }
@@ -103,9 +108,11 @@ function sanitizeName(n) {
   n = String(n || "").replace(/[^\p{L}\p{N} _\-.]/gu, "").trim().slice(0, 16);
   return n || "Player";
 }
-function dirFromAngles(yaw, pitch) {
-  const cp = Math.cos(pitch);
-  return [-Math.sin(yaw) * cp, Math.sin(pitch), -Math.cos(yaw) * cp];
+function sanitizeMode(m) {
+  return MODES.includes(m) ? m : "bots";
+}
+function sanitizeTeam(t) {
+  return t === "CT" ? "CT" : "T";
 }
 function rayAABB(ox, oy, oz, dx, dy, dz, min, max, maxT) {
   let t0 = 0, t1 = maxT;
@@ -120,21 +127,93 @@ function rayAABB(ox, oy, oz, dx, dy, dz, min, max, maxT) {
       if (t0 > t1) return null;
     }
   }
-  return t0;
+  return t0 >= 0 ? t0 : null;
 }
 
 // ----------------------------------------------------------------------------
-//  Game state
+//  Room & Game State (3 isolated rooms: bots, tdm, ffa)
 // ----------------------------------------------------------------------------
-const players = new Map(); // id -> player
-const sockToId = new Map();
 let nextId = 1;
-let rosterDirty = true;
-let lastRoster = 0;
-let tickCount = 0;
+const sockToPlayer = new Map();
+
+function makeRoom(mode) {
+  return {
+    mode,
+    key: "room:" + mode,
+    players: new Map(), // id -> player
+    teamScore: { T: 0, CT: 0 },
+    matchPhase: "live", // "live" | "ended" (used in tdm)
+    matchEndsAt: 0,     // timestamp when current live match or intermission ends
+    matchWinner: "",    // "CT" | "T" | "DRAW"
+    matchMvp: "",
+    lastTdmSync: 0,
+    rosterDirty: true,
+    lastRoster: 0,
+  };
+}
+const rooms = {
+  bots: makeRoom("bots"),
+  tdm: makeRoom("tdm"),
+  ffa: makeRoom("ffa"),
+};
+
+function tdmPayload(room) {
+  const t = now();
+  const remMs = room.matchEndsAt ? Math.max(0, room.matchEndsAt - t) : TDM_MATCH_MS;
+  return {
+    phase: room.matchPhase,
+    score: { T: room.teamScore.T, CT: room.teamScore.CT },
+    limit: TDM_SCORE_LIMIT,
+    remMs,
+    winner: room.matchWinner,
+    mvp: room.matchMvp,
+  };
+}
+
+function resetTdmMatch(room, announce) {
+  room.teamScore = { T: 0, CT: 0 };
+  room.matchPhase = "live";
+  room.matchWinner = "";
+  room.matchMvp = "";
+  room.matchEndsAt = roomHumanCount(room) > 0 ? now() + TDM_MATCH_MS : 0;
+  for (const p of room.players.values()) {
+    p.kills = 0; p.deaths = 0; p.hsKills = 0; p.streak = 0;
+    p.respawnAt = 0;
+    spawnPlayer(p);
+  }
+  room.rosterDirty = true;
+  if (io) {
+    io.to(room.key).emit("tdm", tdmPayload(room));
+    io.to(room.key).emit("ros", roster(room));
+    if (announce) {
+      io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: "New match started! First to " + TDM_SCORE_LIMIT + " kills or 10:00 wins.", sys: 1 });
+    }
+  }
+}
+
+function endTdmMatch(room, reason) {
+  if (room.matchPhase === "ended") return;
+  room.matchPhase = "ended";
+  room.matchEndsAt = now() + TDM_INTERMISSION_MS;
+  if (room.teamScore.CT > room.teamScore.T) room.matchWinner = "CT";
+  else if (room.teamScore.T > room.teamScore.CT) room.matchWinner = "T";
+  else room.matchWinner = "DRAW";
+
+  // Pick MVP (most kills in room)
+  let mvp = null;
+  for (const p of room.players.values()) {
+    if (!mvp || p.kills > mvp.kills || (p.kills === mvp.kills && p.deaths < mvp.deaths)) mvp = p;
+  }
+  room.matchMvp = mvp ? `${mvp.name} (${mvp.kills}K / ${mvp.deaths}D)` : "";
+
+  const msg = room.matchWinner === "CT" ? "COUNTER-TERRORISTS WIN!"
+    : room.matchWinner === "T" ? "TERRORISTS WIN!"
+    : "MATCH DRAW!";
+  io.to(room.key).emit("tdm", tdmPayload(room));
+  io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: `${msg} (${room.teamScore.CT} - ${room.teamScore.T}) ${reason}`, sys: 1 });
+}
 
 function eyeOf(p) { return p.crouch ? 1.1 : 1.7; }
-function heightOf(p) { return p.crouch ? 1.2 : 1.8; }
 
 function freshAmmo() {
   const a = {};
@@ -142,9 +221,11 @@ function freshAmmo() {
   return a;
 }
 
-function makePlayer({ name, skin, bot, sock }) {
+function makePlayer(room, { name, skin, bot, sock, team }) {
+  const cleanTeam = room.mode === "tdm" ? sanitizeTeam(team) : "";
   const p = {
-    id: nextId++, name, skin: clamp(skin | 0, 0, 5), bot: !!bot, sock: sock || null,
+    id: nextId++, room, mode: room.mode, team: cleanTeam,
+    name, skin: clamp(skin | 0, 0, 5), bot: !!bot, sock: sock || null,
     x: 0, y: 0, z: 0, yaw: 0, pitch: 0, crouch: false, wep: "ak47",
     hp: 100, armor: 100, alive: false, kills: 0, deaths: 0, hsKills: 0, streak: 0, best: 0,
     elo: 1000, ping: 0, protUntil: 0, respawnAt: 0, ammo: freshAmmo(),
@@ -152,28 +233,43 @@ function makePlayer({ name, skin, bot, sock }) {
     stat: null, ai: null, vx: 0, vy: 0, vz: 0, onGround: true, h: 1.8, lastShotAt: 0,
   };
   if (!bot) { p.stat = statFor(name); p.elo = p.stat.elo; }
-  players.set(p.id, p);
+  room.players.set(p.id, p);
   return p;
 }
 
-function pickSpawn(self) {
+function isSameTeam(a, b) {
+  return !!(a && b && a.mode === "tdm" && a.team && a.team === b.team);
+}
+
+function pickSpawn(room, self) {
   const spawns = MAPLIB.MAP.spawns;
-  const alive = [];
-  for (const q of players.values()) if (q.alive && q !== self) alive.push(q);
-  let scored = spawns.map((s) => {
+  let pool = spawns;
+  if (room.mode === "tdm" && self.team) {
+    // T spawns on South side (z > 0), CT spawns on North side (z <= 0)
+    const side = spawns.filter((s) => (self.team === "T" ? s.z > 0 : s.z <= 0));
+    if (side.length >= 3) pool = side;
+  }
+  const enemies = [];
+  for (const q of room.players.values()) {
+    if (!q.alive || q === self) continue;
+    if (room.mode === "tdm" && isSameTeam(self, q)) continue;
+    enemies.push(q);
+  }
+  const scored = pool.map((s) => {
     let d = Infinity;
-    for (const q of alive) d = Math.min(d, Math.hypot(q.x - s.x, q.z - s.z) + Math.abs(q.y - s.y));
+    for (const q of enemies) d = Math.min(d, Math.hypot(q.x - s.x, q.z - s.z) + Math.abs(q.y - s.y));
     return { s, d };
   });
   scored.sort((a, b) => b.d - a.d);
   const top = scored.slice(0, Math.min(3, scored.length));
-  return top[Math.floor(Math.random() * top.length)].s; // furthest from all living players
+  return top[Math.floor(Math.random() * top.length)].s;
 }
 
 function spawnPlayer(p) {
-  const s = pickSpawn(p);
+  const room = p.room;
+  const s = pickSpawn(room, p);
   p.x = s.x; p.y = s.y; p.z = s.z; p.vx = p.vy = p.vz = 0; p.onGround = true; p.crouch = false; p.h = 1.8;
-  p.yaw = Math.atan2(s.x, s.z); // face the map centre
+  p.yaw = Math.atan2(s.x, s.z);
   p.pitch = 0;
   p.hp = 100; p.armor = 100; p.alive = true;
   p.protUntil = now() + PROTECT_MS;
@@ -183,40 +279,43 @@ function spawnPlayer(p) {
   p.hist = [];
   p.budget = 3; p.lastState = now();
   if (p.bot) { p.wep = botPickWeapon(p, 20); initBotAI(p); }
-  io.to("game").emit("spawn", { id: p.id, x: round2(p.x), y: round2(p.y), z: round2(p.z), yaw: round2(p.yaw) });
+  io.to(room.key).emit("spawn", { id: p.id, x: round2(p.x), y: round2(p.y), z: round2(p.z), yaw: round2(p.yaw) });
   if (p.sock) {
-    p.sock.emit("you", { x: p.x, y: p.y, z: p.z, yaw: p.yaw, hp: p.hp, armor: p.armor, ammo: p.ammo, wep: p.wep });
+    p.sock.emit("you", { x: p.x, y: p.y, z: p.z, yaw: p.yaw, hp: p.hp, armor: p.armor, ammo: p.ammo, wep: p.wep, team: p.team });
   }
 }
 
-function humanCount() { let n = 0; for (const p of players.values()) if (!p.bot && p.sock) n++; return n; }
-function botCount() { let n = 0; for (const p of players.values()) if (p.bot) n++; return n; }
+function roomHumanCount(room) { let n = 0; for (const p of room.players.values()) if (!p.bot && p.sock) n++; return n; }
+function roomBotCount(room) { let n = 0; for (const p of room.players.values()) if (p.bot) n++; return n; }
 
+// Bots ONLY exist inside the "bots" room!
 function balanceBots() {
-  const want = Math.max(0, MIN_PLAYERS - humanCount());
-  let have = botCount();
+  const room = rooms.bots;
+  const humans = roomHumanCount(room);
+  const want = humans > 0 ? Math.max(0, MIN_BOT_PLAYERS - humans) : 5;
+  let have = roomBotCount(room);
   while (have > want) {
     let victim = null;
-    for (const p of players.values()) if (p.bot && (!p.alive || !victim)) { victim = p; if (!p.alive) break; }
+    for (const p of room.players.values()) if (p.bot && (!p.alive || !victim)) { victim = p; if (!p.alive) break; }
     if (!victim) break;
-    players.delete(victim.id);
-    io.to("game").emit("leave", { id: victim.id });
+    room.players.delete(victim.id);
+    io.to(room.key).emit("leave", { id: victim.id });
     have--;
   }
   while (have < want) {
-    const used = new Set([...players.values()].map((p) => p.name));
+    const used = new Set([...room.players.values()].map((p) => p.name));
     const pool = BOT_NAMES.filter((n) => !used.has(n));
     const name = pool.length ? pool[Math.floor(Math.random() * pool.length)] : "Bot" + nextId;
-    const b = makePlayer({ name, skin: Math.floor(Math.random() * 6), bot: true });
+    const b = makePlayer(room, { name, skin: Math.floor(Math.random() * 6), bot: true, team: "" });
     b.ping = 0;
     spawnPlayer(b);
     have++;
   }
-  rosterDirty = true;
+  room.rosterDirty = true;
 }
 
 // ----------------------------------------------------------------------------
-//  Lag compensation: where was player p at time t ?
+//  Lag compensation
 // ----------------------------------------------------------------------------
 function recordHist(p, t) {
   p.hist.push({ t, x: p.x, y: p.y, z: p.z, c: p.crouch });
@@ -256,6 +355,7 @@ function applyDamage(victim, attacker, dmg, hs, weaponId, dist) {
 
 function killPlayer(victim, killer, weaponId, hs, dist) {
   if (!victim.alive) return;
+  const room = victim.room;
   victim.alive = false; victim.hp = 0;
   victim.deaths++; victim.streak = 0;
   victim.respawnAt = now() + RESPAWN_MS;
@@ -267,6 +367,9 @@ function killPlayer(victim, killer, weaponId, hs, dist) {
     killer.kills++; killer.streak++;
     if (hs) killer.hsKills++;
     if (killer.streak > killer.best) killer.best = killer.streak;
+    if (room.mode === "tdm" && room.matchPhase === "live" && (killer.team === "T" || killer.team === "CT")) {
+      room.teamScore[killer.team]++;
+    }
     if (!killer.bot) {
       const st = killer.stat;
       let gain = 20 + (hs ? 5 : 0) + (weaponId === "knife" ? 10 : 0);
@@ -285,11 +388,14 @@ function killPlayer(victim, killer, weaponId, hs, dist) {
     victim.elo = st.elo; vDelta = st.elo - before;
   }
   scheduleSave();
-  rosterDirty = true;
+  room.rosterDirty = true;
 
-  io.to("game").emit("kill", {
-    k: self ? 0 : killer.id, v: victim.id, kn: self ? "" : killer.name, vn: victim.name,
+  io.to(room.key).emit("kill", {
+    k: self ? 0 : killer.id, v: victim.id,
+    kn: self ? "" : killer.name, vn: victim.name,
+    kt: self ? "" : killer.team, vt: victim.team,
     w: weaponId, hs: !!hs, d: Math.round(dist || 0), ks: self ? 0 : killer.streak,
+    ts: room.mode === "tdm" ? { ...room.teamScore } : null,
   });
   if (victim.sock) {
     victim.sock.emit("dead", {
@@ -298,12 +404,19 @@ function killPlayer(victim, killer, weaponId, hs, dist) {
     });
   }
   if (!self && killer.sock) killer.sock.emit("elo", { elo: killer.elo, delta: eloDelta });
+
+  if (room.mode === "tdm" && room.matchPhase === "live") {
+    io.to(room.key).emit("tdm", tdmPayload(room));
+    if (room.teamScore.CT >= TDM_SCORE_LIMIT || room.teamScore.T >= TDM_SCORE_LIMIT) {
+      endTdmMatch(room, "Score limit reached.");
+    }
+  }
 }
 
 function cancelProtection(p) { p.protUntil = 0; }
 
-// Fire a ranged bullet (hitscan). Origin comes from server-known position.
 function fireBullet(shooter, dir, weaponId) {
+  const room = shooter.room;
   const wdef = W[weaponId];
   const eye = eyeOf(shooter);
   const ox = shooter.x, oy = shooter.y + eye, oz = shooter.z;
@@ -313,8 +426,9 @@ function fireBullet(shooter, dir, weaponId) {
   const world = MAPLIB.rayWorld(ox, oy, oz, dx, dy, dz, wdef.range);
   let bestT = world ? world.t : wdef.range;
   let hit = null;
-  for (const v of players.values()) {
+  for (const v of room.players.values()) {
     if (v === shooter || !v.alive || v.protUntil > t) continue;
+    if (isSameTeam(shooter, v)) continue; // No friendly fire in TDM
     const pos = rewind ? posAt(v, t - rewind) : { x: v.x, y: v.y, z: v.z, c: v.crouch };
     const h = pos.c ? 1.2 : 1.8;
     const headMin = [pos.x - 0.28, pos.y + h - 0.46, pos.z - 0.28], headMax = [pos.x + 0.28, pos.y + h + 0.04, pos.z + 0.28];
@@ -336,18 +450,20 @@ function fireBullet(shooter, dir, weaponId) {
     const dmg = applyDamage(hit.v, shooter, raw, hit.hs, weaponId, bestT);
     msg.h = { v: hit.v.id, hs: hit.hs, dmg, hp: Math.max(0, hit.v.hp) };
   }
-  io.to("game").emit("shot", msg);
+  io.to(room.key).emit("shot", msg);
   shooter.lastShotAt = t;
-  // bots hear nearby shots
-  for (const b of players.values()) {
-    if (!b.bot || !b.alive || b === shooter || !b.ai) continue;
-    if (Math.hypot(b.x - shooter.x, b.z - shooter.z) < 45 && !b.ai.target) b.ai.heard = { x: shooter.x, y: shooter.y, z: shooter.z, t };
+  if (room.mode === "bots") {
+    for (const b of room.players.values()) {
+      if (!b.bot || !b.alive || b === shooter || !b.ai) continue;
+      if (Math.hypot(b.x - shooter.x, b.z - shooter.z) < 35 && !b.ai.target) b.ai.heard = { x: shooter.x, y: shooter.y, z: shooter.z, t };
+    }
   }
 }
 
 function tryShoot(p, dir) {
   const t = now();
   if (!p.alive) return false;
+  if (p.mode === "tdm" && p.room.matchPhase === "ended") return false;
   const wdef = W[p.wep];
   if (!wdef || wdef.melee) return false;
   if (t < p.nextFire - 40) return false;
@@ -372,7 +488,7 @@ function startReload(p) {
   const am = p.ammo[p.wep];
   if (p.reloadEnd > t || am.mag >= wdef.mag || am.res <= 0) return;
   p.reloadEnd = t + wdef.reload * 1000; p.reloadWep = p.wep;
-  io.to("game").emit("reloading", { id: p.id, w: p.wep });
+  io.to(p.room.key).emit("reloading", { id: p.id, w: p.wep });
 }
 function finishReload(p) {
   const am = p.ammo[p.reloadWep];
@@ -388,6 +504,8 @@ function finishReload(p) {
 function doMelee(p, kind) {
   const t = now();
   if (!p.alive || p.wep !== "knife") return;
+  if (p.mode === "tdm" && p.room.matchPhase === "ended") return;
+  const room = p.room;
   const wd = W.knife;
   const interval = kind === "stab" ? wd.stabInterval : wd.interval;
   if (t < p.nextFire - 40) return;
@@ -396,8 +514,9 @@ function doMelee(p, kind) {
   const fwd = [-Math.sin(p.yaw), -Math.cos(p.yaw)];
   const ex = p.x, ey = p.y + eyeOf(p), ez = p.z;
   let best = null, bd = Infinity;
-  for (const v of players.values()) {
+  for (const v of room.players.values()) {
     if (v === p || !v.alive || v.protUntil > t) continue;
+    if (isSameTeam(p, v)) continue;
     const dx = v.x - p.x, dz = v.z - p.z, d = Math.hypot(dx, dz);
     if (d > wd.range + 0.4 || d < 1e-3) continue;
     if ((dx * fwd[0] + dz * fwd[1]) / d < 0.45) continue;
@@ -416,22 +535,22 @@ function doMelee(p, kind) {
     const real = applyDamage(best, p, dmg, false, "knife", bd);
     msg.h = { v: best.id, dmg: real, hp: Math.max(0, best.hp), back, x: round2(best.x), y: round2(best.y + 1.1), z: round2(best.z) };
   }
-  io.to("game").emit("melee", msg);
+  io.to(room.key).emit("melee", msg);
 }
 
 // ----------------------------------------------------------------------------
-//  Smart AI bots
+//  Easier Smart AI bots (ONLY in "bots" mode)
 // ----------------------------------------------------------------------------
-const BOT_SPEED = 6.4;
+const BOT_SPEED = 5.2;
 
 function initBotAI(b) {
   const r = Math.random();
   b.ai = {
-    pref: r < 0.36 ? "ak47" : r < 0.7 ? "m4a1" : r < 0.82 ? "awp" : "deagle",
-    skill: rnd(0.75, 1.35),            // aim error multiplier (higher = worse)
-    react: rnd(0.28, 0.5),
-    target: null, reactT: 0, seenT: 0, lastSeen: null, senseT: rnd(0, 0.2),
-    strafeDir: Math.random() < 0.5 ? -1 : 1, strafeT: rnd(0.4, 1.2),
+    pref: r < 0.38 ? "ak47" : r < 0.74 ? "m4a1" : r < 0.80 ? "awp" : "deagle",
+    skill: rnd(1.45, 2.25),            // looser aim (higher = easier)
+    react: rnd(0.55, 0.95),            // slower reaction (550-950ms)
+    target: null, reactT: 0, seenT: 0, lastSeen: null, senseT: rnd(0, 0.25),
+    strafeDir: Math.random() < 0.5 ? -1 : 1, strafeT: rnd(0.6, 1.6),
     burst: 0, burstPause: 0, aimHead: false,
     goal: -1, cur: -1, stuckT: 0, lastX: b.x, lastZ: b.z, stuckN: 0, wanderT: 0,
     heard: null, switchT: 0, yawGoal: b.yaw,
@@ -455,9 +574,9 @@ function botPickWeapon(b, dist) {
   const has = (id) => a[id].mag + a[id].res > 0;
   let want = ai ? ai.pref : "ak47";
   if (dist > 55 && has("awp") && ai && ai.pref === "awp") want = "awp";
-  if (dist < 3 && Math.random() < 0.15) want = "knife";
+  if (dist < 3 && Math.random() < 0.12) want = "knife";
   if (!has(want) && want !== "knife") want = has("deagle") ? "deagle" : "knife";
-  if (want === "awp" && dist < 8 && has("deagle")) want = "deagle";
+  if (want === "awp" && dist < 10 && has("deagle")) want = "deagle";
   return want;
 }
 
@@ -465,50 +584,51 @@ function gaussish() { return (Math.random() + Math.random() + Math.random() - 1.
 
 function botSense(b, t) {
   const ai = b.ai;
+  const room = b.room;
   const eye = [b.x, b.y + 1.6, b.z];
   let best = null, bd = Infinity;
   const fwd = [-Math.sin(b.yaw), -Math.cos(b.yaw)];
-  for (const v of players.values()) {
+  for (const v of room.players.values()) {
     if (v === b || !v.alive || v.protUntil > t) continue;
     const dx = v.x - b.x, dz = v.z - b.z, d = Math.hypot(dx, dz);
-    if (d > 75 || d < 1e-3) continue;
+    if (d > 62 || d < 1e-3) continue;
     const dot = (dx * fwd[0] + dz * fwd[1]) / d;
-    const recentlyHurt = b.lastShotAt && t - b.lastShotAt < 1500;
-    if (dot < 0.3 && !(ai.target === v.id) && !recentlyHurt && d > 10) continue; // outside ~145 deg FOV
+    const recentlyHurt = b.lastShotAt && t - b.lastShotAt < 1200;
+    if (dot < 0.42 && !(ai.target === v.id) && !recentlyHurt && d > 8) continue;
     if (d >= bd) continue;
     const vh = v.crouch ? 1.2 : 1.8;
     if (MAPLIB.lineOfSight(eye[0], eye[1], eye[2], v.x, v.y + vh * 0.62, v.z) ||
         MAPLIB.lineOfSight(eye[0], eye[1], eye[2], v.x, v.y + vh - 0.15, v.z)) { best = v; bd = d; }
   }
   if (best) {
-    if (ai.target !== best.id) { ai.target = best.id; ai.reactT = ai.react * rnd(0.8, 1.2); ai.burst = 0; ai.burstPause = 0; }
+    if (ai.target !== best.id) { ai.target = best.id; ai.reactT = ai.react * rnd(0.85, 1.25); ai.burst = 0; ai.burstPause = 0; }
     ai.lastSeen = { x: best.x, y: best.y, z: best.z, t };
     ai.seenT = t;
   } else if (ai.target) {
-    const tv = players.get(ai.target);
-    if (!tv || !tv.alive || t - ai.seenT > 2500) ai.target = null;
+    const tv = room.players.get(ai.target);
+    if (!tv || !tv.alive || t - ai.seenT > 2200) ai.target = null;
   }
 }
 
 function botStep(b, dt, t) {
   const ai = b.ai;
+  const room = b.room;
   if (!ai) return;
   ai.senseT -= dt;
-  if (ai.senseT <= 0) { ai.senseT = rnd(0.12, 0.22); botSense(b, t); }
+  if (ai.senseT <= 0) { ai.senseT = rnd(0.18, 0.3); botSense(b, t); }
 
-  const target = ai.target ? players.get(ai.target) : null;
+  const target = ai.target ? room.players.get(ai.target) : null;
   const visible = !!target && target.alive && t - ai.seenT < 300;
   let wishX = 0, wishZ = 0, moveMul = 1;
   const speedBase = BOT_SPEED * W[b.wep].speed;
 
-  // weapon management
   ai.switchT -= dt;
   if (visible && ai.switchT <= 0) {
     const dist = Math.hypot(target.x - b.x, target.z - b.z);
     const want = botPickWeapon(b, dist);
     if (want !== b.wep && !(b.reloadEnd > t)) {
-      b.wep = want; b.nextFire = Math.max(b.nextFire, t + 350); ai.switchT = 4;
-    } else ai.switchT = 1.5;
+      b.wep = want; b.nextFire = Math.max(b.nextFire, t + 450); ai.switchT = 4.5;
+    } else ai.switchT = 1.8;
   }
   const am = b.ammo[b.wep];
   if (b.reloadEnd && b.reloadEnd <= t) finishReload(b);
@@ -520,50 +640,47 @@ function botStep(b, dt, t) {
 
   if (visible) {
     const dx = target.x - b.x, dz = target.z - b.z, dist = Math.hypot(dx, dz);
-    const aimY = target.y + (ai.aimHead ? (target.crouch ? 1.05 : 1.62) : (target.crouch ? 0.7 : 1.15));
+    const aimY = target.y + (ai.aimHead ? (target.crouch ? 1.05 : 1.62) : (target.crouch ? 0.7 : 1.12));
     goalYaw = Math.atan2(-dx, -dz);
     goalPitch = Math.atan2(aimY - (b.y + 1.6), Math.max(0.1, dist));
     ai.heard = null;
 
-    // strafe while fighting; close the distance if far away
     ai.strafeT -= dt;
-    if (ai.strafeT <= 0) { ai.strafeDir = -ai.strafeDir; ai.strafeT = rnd(0.45, 1.4); if (Math.random() < 0.25) ai.strafeDir = Math.random() < 0.5 ? -1 : 1; }
+    if (ai.strafeT <= 0) { ai.strafeDir = -ai.strafeDir; ai.strafeT = rnd(0.6, 1.6); if (Math.random() < 0.25) ai.strafeDir = Math.random() < 0.5 ? -1 : 1; }
     const nx = dx / (dist || 1), nz = dz / (dist || 1);
-    wishX = -nz * ai.strafeDir * 0.8; wishZ = nx * ai.strafeDir * 0.8;
-    if (dist > 28 && !W[b.wep].melee && b.wep !== "awp") { wishX += nx * 0.6; wishZ += nz * 0.6; }
-    else if (dist < 7 && !W[b.wep].melee) { wishX -= nx * 0.5; wishZ -= nz * 0.5; }
+    wishX = -nz * ai.strafeDir * 0.65; wishZ = nx * ai.strafeDir * 0.65;
+    if (dist > 28 && !W[b.wep].melee && b.wep !== "awp") { wishX += nx * 0.55; wishZ += nz * 0.55; }
+    else if (dist < 7 && !W[b.wep].melee) { wishX -= nx * 0.45; wishZ -= nz * 0.45; }
     if (W[b.wep].melee) { wishX = nx; wishZ = nz; }
-    moveMul = b.wep === "awp" ? 0.15 : 0.75;
+    moveMul = b.wep === "awp" ? 0.15 : 0.65;
 
-    // shooting
     ai.reactT -= dt;
     ai.burstPause -= dt;
     const wd = W[b.wep];
     const yawErr = Math.abs(((goalYaw - b.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
-    if (ai.reactT <= 0 && yawErr < 0.12 && t >= b.nextFire && !(b.reloadEnd > t)) {
+    if (ai.reactT <= 0 && yawErr < 0.15 && t >= b.nextFire && !(b.reloadEnd > t)) {
       if (wd.melee) {
-        if (dist < 2.3) doMelee(b, Math.random() < 0.3 ? "stab" : "slash");
-      } else if (am.mag > 0 && dist < 90) {
+        if (dist < 2.2) doMelee(b, Math.random() < 0.2 ? "stab" : "slash");
+      } else if (am.mag > 0 && dist < 80) {
         if (wd.auto) {
-          if (ai.burst <= 0 && ai.burstPause <= 0) { ai.burst = 2 + Math.floor(Math.random() * 5); ai.aimHead = Math.random() < 0.18; }
-          if (ai.burst > 0) { botShoot(b, target, dist); ai.burst--; if (ai.burst <= 0) ai.burstPause = rnd(0.25, 0.7); }
+          if (ai.burst <= 0 && ai.burstPause <= 0) { ai.burst = 2 + Math.floor(Math.random() * 3); ai.aimHead = Math.random() < 0.07; }
+          if (ai.burst > 0) { botShoot(b, target, dist); ai.burst--; if (ai.burst <= 0) ai.burstPause = rnd(0.55, 1.15); }
         } else if (ai.burstPause <= 0) {
           botShoot(b, target, dist);
-          ai.burstPause = b.wep === "awp" ? rnd(0.1, 0.5) : rnd(0.05, 0.3);
-          ai.aimHead = Math.random() < 0.2;
+          ai.burstPause = b.wep === "awp" ? rnd(0.45, 0.95) : rnd(0.25, 0.6);
+          ai.aimHead = Math.random() < 0.08;
         }
       }
     }
   } else {
-    // investigate sounds / last seen position, otherwise patrol the waypoint graph
-    if (ai.heard && t - ai.heard.t < 4000 && ai.goal !== -2) {
+    if (ai.heard && t - ai.heard.t < 3500 && ai.goal !== -2) {
       ai.goal = MAPLIB.nearestWaypoint(ai.heard.x, ai.heard.y, ai.heard.z);
       ai.heard = null;
-    } else if (ai.lastSeen && t - ai.lastSeen.t < 3500 && !ai.chasing) {
+    } else if (ai.lastSeen && t - ai.lastSeen.t < 3000 && !ai.chasing) {
       ai.goal = MAPLIB.nearestWaypoint(ai.lastSeen.x, ai.lastSeen.y, ai.lastSeen.z);
       ai.chasing = true;
     }
-    if (t - (ai.lastSeen ? ai.lastSeen.t : 0) > 4000) ai.chasing = false;
+    if (t - (ai.lastSeen ? ai.lastSeen.t : 0) > 3500) ai.chasing = false;
     const wps = MAPLIB.MAP.waypoints;
     if (ai.cur < 0) ai.cur = MAPLIB.nearestWaypoint(b.x, b.y, b.z);
     let next = ai.cur === ai.goal ? ai.goal : MAPLIB.nextWaypointToward(ai.cur, ai.goal);
@@ -577,19 +694,15 @@ function botStep(b, dt, t) {
       wishX = dx / d; wishZ = dz / d;
       goalYaw = Math.atan2(-dx, -dz);
     }
-    // reload when idle & low
     if (!W[b.wep].melee && am.mag < W[b.wep].mag * 0.4 && !(b.reloadEnd > t)) startReload(b);
-    // return to preferred weapon
-    if (b.wep !== ai.pref && !(b.reloadEnd > t) && b.ammo[ai.pref].mag + b.ammo[ai.pref].res > 0 && Math.random() < dt) { b.wep = ai.pref; b.nextFire = Math.max(b.nextFire, t + 400); }
+    if (b.wep !== ai.pref && !(b.reloadEnd > t) && b.ammo[ai.pref].mag + b.ammo[ai.pref].res > 0 && Math.random() < dt) { b.wep = ai.pref; b.nextFire = Math.max(b.nextFire, t + 450); }
   }
 
-  // turn toward goal yaw smoothly
   let dyaw = ((goalYaw - b.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
-  const maxTurn = (visible ? 7 : 4.5) * dt;
+  const maxTurn = (visible ? 4.2 : 3.4) * dt;
   b.yaw += clamp(dyaw, -maxTurn, maxTurn);
-  b.pitch += clamp(goalPitch - b.pitch, -3 * dt, 3 * dt);
+  b.pitch += clamp(goalPitch - b.pitch, -2.5 * dt, 2.5 * dt);
 
-  // stuck detection
   ai.stuckT += dt;
   if (ai.stuckT > 1) {
     const moved = Math.hypot(b.x - ai.lastX, b.z - ai.lastZ);
@@ -613,63 +726,121 @@ function botStep(b, dt, t) {
 
 function botShoot(b, target, dist) {
   const ai = b.ai;
-  const wd = W[b.wep];
-  const moving = Math.hypot(b.vx, b.vz) > 2;
+  const moving = Math.hypot(b.vx, b.vz) > 1.8;
   const tx = target.x, tz = target.z;
   const ty = target.y + (ai.aimHead ? (target.crouch ? 1.05 : 1.62) : (target.crouch ? 0.7 : 1.1));
   let dx = tx - b.x, dy = ty - (b.y + 1.7), dz = tz - b.z;
   const d = Math.hypot(dx, dy, dz) || 1;
   dx /= d; dy /= d; dz /= d;
-  // gaussian-ish aim error grows with distance & movement
-  const err = (0.017 + dist * 0.0009) * ai.skill * (moving ? 1.5 : 1) * (b.wep === "awp" ? 0.5 : 1) * (b.wep === "deagle" ? 1.1 : 1);
-  dx += gaussish() * err; dy += gaussish() * err * 0.8; dz += gaussish() * err;
+  const err = (0.032 + dist * 0.0014) * ai.skill * (moving ? 1.55 : 1) * (b.wep === "awp" ? 0.85 : 1) * (b.wep === "deagle" ? 1.2 : 1);
+  dx += gaussish() * err; dy += gaussish() * err * 0.85; dz += gaussish() * err;
   const l = Math.hypot(dx, dy, dz);
   tryShoot(b, [dx / l, dy / l, dz / l]);
 }
 
 // ----------------------------------------------------------------------------
-//  Main tick
+//  Main tick (updates all 3 rooms independently)
 // ----------------------------------------------------------------------------
 function tick() {
   const t = now();
   const dt = TICK_MS / 1000;
-  tickCount++;
 
-  for (const p of players.values()) {
-    if (p.reloadEnd && p.reloadEnd <= t) finishReload(p);
-    if (!p.alive) {
-      if (p.respawnAt && t >= p.respawnAt && (p.bot || p.sock)) { p.respawnAt = 0; spawnPlayer(p); }
-      continue;
+  for (const mode of MODES) {
+    const room = rooms[mode];
+    const hasHumans = roomHumanCount(room) > 0;
+    if (!hasHumans && room.players.size === 0) continue;
+
+    // TDM match timer & intermission management
+    if (mode === "tdm") {
+      if (!hasHumans) {
+        if (room.matchEndsAt !== 0 || room.teamScore.CT || room.teamScore.T) {
+          room.teamScore = { T: 0, CT: 0 };
+          room.matchPhase = "live";
+          room.matchEndsAt = 0;
+          room.matchWinner = "";
+          room.matchMvp = "";
+        }
+        continue;
+      }
+      if (!room.matchEndsAt) room.matchEndsAt = t + TDM_MATCH_MS;
+      if (room.matchPhase === "live" && t >= room.matchEndsAt) {
+        endTdmMatch(room, "Time expired.");
+      } else if (room.matchPhase === "ended" && t >= room.matchEndsAt) {
+        resetTdmMatch(room, true);
+      }
+      if (t - room.lastTdmSync >= 1000) {
+        room.lastTdmSync = t;
+        io.to(room.key).emit("tdm", tdmPayload(room));
+      }
     }
-    if (p.bot) {
-      botStep(p, dt, t);
-      recordHist(p, t);
+
+    for (const p of room.players.values()) {
+      if (p.reloadEnd && p.reloadEnd <= t) finishReload(p);
+      if (!p.alive) {
+        if (p.respawnAt && t >= p.respawnAt && (p.bot || p.sock)) { p.respawnAt = 0; spawnPlayer(p); }
+        continue;
+      }
+      if (p.bot && hasHumans) {
+        botStep(p, dt, t);
+        recordHist(p, t);
+      }
     }
-  }
 
-  const list = [];
-  for (const p of players.values()) {
-    const flags = (p.alive ? 1 : 0) | (p.crouch ? 2 : 0) | (p.protUntil > t ? 4 : 0) | (p.reloadEnd > t ? 8 : 0);
-    list.push([p.id, round2(p.x), round2(p.y), round2(p.z), round2(p.yaw), round2(p.pitch), flags, WEAPON_ORDER.indexOf(p.wep), Math.max(0, Math.round(p.hp))]);
-  }
-  io.to("game").emit("snap", { t, p: list });
+    if (!hasHumans) continue;
 
-  if (rosterDirty || t - lastRoster > 1500) {
-    rosterDirty = false; lastRoster = t;
-    io.to("game").emit("ros", roster());
+    const list = [];
+    for (const p of room.players.values()) {
+      const flags = (p.alive ? 1 : 0) | (p.crouch ? 2 : 0) | (p.protUntil > t ? 4 : 0) | (p.reloadEnd > t ? 8 : 0);
+      list.push([p.id, round2(p.x), round2(p.y), round2(p.z), round2(p.yaw), round2(p.pitch), flags, WEAPON_ORDER.indexOf(p.wep), Math.max(0, Math.round(p.hp))]);
+    }
+    io.to(room.key).emit("snap", { t, p: list });
+
+    if (room.rosterDirty || t - room.lastRoster > 1500) {
+      room.rosterDirty = false; room.lastRoster = t;
+      io.to(room.key).emit("ros", roster(room));
+    }
   }
 }
 
-function roster() {
+function roster(room) {
   const out = [];
-  for (const p of players.values()) {
-    out.push({ id: p.id, n: p.name, s: p.skin, k: p.kills, d: p.deaths, hs: p.hsKills, elo: p.elo, ping: p.bot ? 0 : p.ping, b: p.bot ? 1 : 0, st: p.streak });
+  for (const p of room.players.values()) {
+    out.push({
+      id: p.id, n: p.name, s: p.skin, t: p.team,
+      k: p.kills, d: p.deaths, hs: p.hsKills, elo: p.elo,
+      ping: p.bot ? 0 : p.ping, b: p.bot ? 1 : 0, st: p.streak,
+    });
   }
   return out;
 }
 
+function tdmTeamList() {
+  const CT = [], T = [];
+  for (const p of rooms.tdm.players.values()) {
+    const item = { id: p.id, n: p.name, elo: p.elo, k: p.kills, d: p.deaths };
+    if (p.team === "CT") CT.push(item);
+    else T.push(item);
+  }
+  CT.sort((a, b) => b.k - a.k || a.d - b.d);
+  T.sort((a, b) => b.k - a.k || a.d - b.d);
+  return { CT, T, ...tdmPayload(rooms.tdm) };
+}
+
 function lobbyInfo() {
-  return { humans: humanCount(), bots: botCount(), top: topBoard(15) };
+  const botsH = roomHumanCount(rooms.bots);
+  const botsB = roomBotCount(rooms.bots);
+  const tdmH = roomHumanCount(rooms.tdm);
+  const ffaH = roomHumanCount(rooms.ffa);
+  return {
+    humans: botsH + tdmH + ffaH,
+    bots: botsB,
+    modes: {
+      bots: { humans: botsH, bots: botsB },
+      tdm: { humans: tdmH, ...tdmTeamList() },
+      ffa: { humans: ffaH },
+    },
+    top: topBoard(15),
+  };
 }
 
 // ----------------------------------------------------------------------------
@@ -685,16 +856,48 @@ function onConnection(sock) {
     if (p) return;
     data = data || {};
     const name = sanitizeName(data.name);
-    p = makePlayer({ name, skin: num(data.skin, 0), bot: false, sock });
-    sockToId.set(sock.id, p.id);
-    sock.join("game");
-    balanceBots();
+    const mode = sanitizeMode(data.mode);
+    const room = rooms[mode];
+    const team = mode === "tdm" ? sanitizeTeam(data.team) : "";
+    const wasEmpty = roomHumanCount(room) === 0;
+    p = makePlayer(room, { name, skin: num(data.skin, 0), bot: false, sock, team });
+    sockToPlayer.set(sock.id, p);
+    sock.join(room.key);
+    if (mode === "bots") balanceBots();
+    if (mode === "tdm" && (wasEmpty || !room.matchEndsAt)) {
+      room.matchPhase = "live";
+      room.matchEndsAt = now() + TDM_MATCH_MS;
+      room.matchWinner = "";
+      room.matchMvp = "";
+    }
     spawnPlayer(p);
     if (typeof cb === "function") {
-      cb({ id: p.id, t: now(), roster: roster(), you: { x: p.x, y: p.y, z: p.z, yaw: p.yaw, ammo: p.ammo, wep: p.wep } });
+      cb({
+        id: p.id, mode, team: p.team, t: now(),
+        roster: roster(room),
+        tdm: mode === "tdm" ? tdmPayload(room) : null,
+        you: { x: p.x, y: p.y, z: p.z, yaw: p.yaw, ammo: p.ammo, wep: p.wep, team: p.team },
+      });
     }
-    io.to("game").emit("chat", { id: 0, n: "SERVER", m: name + " joined the match", sys: 1 });
-    rosterDirty = true;
+    const tag = team ? ` [${team}]` : "";
+    io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: name + tag + " joined the match", sys: 1 });
+    room.rosterDirty = true;
+  });
+
+  sock.on("switchTeam", (d, cb) => {
+    if (!p || p.mode !== "tdm" || !d) return;
+    const nt = sanitizeTeam(d.team);
+    if (nt === p.team) {
+      if (typeof cb === "function") cb({ ok: true, team: p.team });
+      return;
+    }
+    p.team = nt;
+    p.streak = 0;
+    spawnPlayer(p);
+    p.room.rosterDirty = true;
+    io.to(p.room.key).emit("chat", { id: 0, n: "SERVER", m: p.name + " switched to " + (nt === "CT" ? "Counter-Terrorists" : "Terrorists"), sys: 1 });
+    io.to(p.room.key).emit("ros", roster(p.room));
+    if (typeof cb === "function") cb({ ok: true, team: p.team });
   });
 
   sock.on("state", (s) => {
@@ -747,17 +950,20 @@ function onConnection(sock) {
     p.lastChat = t;
     const m = String(d.m || "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 120);
     if (!m) return;
-    io.to("game").emit("chat", { id: p.id, n: p.name, s: p.skin, m });
+    io.to(p.room.key).emit("chat", { id: p.id, n: p.name, s: p.skin, t: p.team, m });
   });
 
   sock.on("disconnect", () => {
     if (!p) return;
-    players.delete(p.id);
-    sockToId.delete(sock.id);
-    io.to("game").emit("leave", { id: p.id });
-    io.to("game").emit("chat", { id: 0, n: "SERVER", m: p.name + " left the match", sys: 1 });
+    const room = p.room;
+    room.players.delete(p.id);
+    sockToPlayer.delete(sock.id);
+    io.to(room.key).emit("leave", { id: p.id });
+    io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: p.name + " left the match", sys: 1 });
+    room.rosterDirty = true;
+    const wasBots = room.mode === "bots";
     p = null;
-    balanceBots();
+    if (wasBots) balanceBots();
   });
 }
 

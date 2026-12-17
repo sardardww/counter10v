@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DUST 1.6 ARENA - Multiplayer FFA FPS</title>
+<title>DUST 1.6 ARENA - Multiplayer FPS</title>
 <link rel="stylesheet" href="/style.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23f2a21f'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23111' stroke-width='3'/%3E%3Cpath d='M16 2v8M16 22v8M2 16h8M22 16h8' stroke='%23111' stroke-width='3'/%3E%3C/svg%3E">
 <script type="importmap">
@@ -20,15 +20,49 @@
       <div class="logo">
         <div class="logo-top">DUST <span>1.6</span></div>
         <div class="logo-bot">ARENA</div>
-        <div class="logo-sub">Free-For-All &bull; Shared live server &bull; Dust 2 desert</div>
+        <div class="logo-sub">3 Game Modes &bull; Dust 2 Desert &bull; Live Multiplayer</div>
       </div>
 
       <label class="lbl" for="nick">NICKNAME</label>
       <input id="nick" type="text" maxlength="16" placeholder="Enter your name" autocomplete="off" spellcheck="false">
 
-      <div class="skin-row">
+      <div class="lbl">GAME MODE</div>
+      <div id="modePicker" class="mode-grid">
+        <button type="button" class="mode-btn sel" data-mode="bots">
+          <span class="m-title">WITH BOTS</span>
+          <span class="m-sub" id="modeBotsCnt">Easy AI Practice</span>
+        </button>
+        <button type="button" class="mode-btn" data-mode="tdm">
+          <span class="m-title">TERROR vs CT</span>
+          <span class="m-sub" id="modeTdmCnt">0 online &bull; No bots</span>
+        </button>
+        <button type="button" class="mode-btn" data-mode="ffa">
+          <span class="m-title">ALL FOR THEMSELVES</span>
+          <span class="m-sub" id="modeFfaCnt">0 online &bull; PvP only</span>
+        </button>
+      </div>
+
+      <!-- CS2-style live Team Picker (visible only in Terror vs CT mode) -->
+      <div id="teamPicker" class="team-picker hidden">
+        <div class="tp-head">
+          <span>CHOOSE YOUR SIDE</span>
+          <span id="lobbyTdmScore" class="tp-score">CT 0 - 0 T &bull; 10:00</span>
+        </div>
+        <div class="tp-cols">
+          <button type="button" id="teamBtnCT" class="tp-card ct sel">
+            <div class="tp-title"><span>COUNTER-TERRORISTS</span><b id="lobbyCTCount">0</b></div>
+            <div id="lobbyCTList" class="tp-roster"></div>
+          </button>
+          <button type="button" id="teamBtnT" class="tp-card t">
+            <div class="tp-title"><span>TERRORISTS</span><b id="lobbyTCount">0</b></div>
+            <div id="lobbyTList" class="tp-roster"></div>
+          </button>
+        </div>
+      </div>
+
+      <div id="skinRow" class="skin-row">
         <div class="skin-col">
-          <div class="lbl">OUTFIT: <b id="skinName"></b></div>
+          <div class="lbl" id="skinLbl">OUTFIT: <b id="skinName"></b></div>
           <div id="skins" class="skins"></div>
         </div>
         <canvas id="skinPreview" width="220" height="280"></canvas>
@@ -43,7 +77,7 @@
       <div class="keys">
         <div><b>WASD</b> move</div><div><b>MOUSE</b> aim</div><div><b>SPACE</b> jump</div><div><b>SHIFT</b> walk</div>
         <div><b>C / CTRL</b> crouch</div><div><b>L-CLICK</b> shoot</div><div><b>R-CLICK</b> scope / stab</div><div><b>R</b> reload</div>
-        <div><b>1-5 / WHEEL</b> weapons</div><div><b>Q</b> last weapon</div><div><b>TAB</b> scoreboard</div><div><b>Y / ENTER</b> chat</div>
+        <div><b>1-5 / WHEEL</b> weapons</div><div><b>M</b> switch team</div><div><b>TAB</b> scoreboard</div><div><b>Y / ENTER</b> chat</div>
       </div>
     </section>
 
@@ -64,6 +98,31 @@
 <div id="hud" class="hidden">
   <canvas id="radar" width="180" height="180"></canvas>
   <div id="pingBox">PING <span id="pingVal">0 ms</span></div>
+
+  <!-- CS-style Top-Center TDM Timer & Scoreboard -->
+  <div id="tdmHud" class="tdm-hud hidden">
+    <div class="th-side ct">
+      <span class="th-tag">CT</span>
+      <span id="tdmCTScore" class="th-num">0</span>
+    </div>
+    <div class="th-mid">
+      <div id="tdmTimer" class="th-timer">10:00</div>
+      <div id="tdmMeta" class="th-meta">FIRST TO 50</div>
+    </div>
+    <div class="th-side t">
+      <span id="tdmTScore" class="th-num">0</span>
+      <span class="th-tag">T</span>
+    </div>
+  </div>
+
+  <!-- TDM Victory / Intermission Banner -->
+  <div id="tdmEnd" class="tdm-end hidden">
+    <div id="tdmEndTitle" class="te-title">COUNTER-TERRORISTS WIN!</div>
+    <div id="tdmEndScore" class="te-score">50 - 32</div>
+    <div id="tdmEndMvp" class="te-mvp">MVP: Player</div>
+    <div id="tdmEndNext" class="te-next">Next match starting in 6s...</div>
+  </div>
+
   <div id="killfeed"></div>
 
   <div id="crosshair">
@@ -105,12 +164,14 @@
   </div>
 
   <div id="scoreboard" class="hidden">
-    <h3>SCOREBOARD</h3>
+    <h3 id="sbTitle">SCOREBOARD</h3>
     <div id="sbInfo"></div>
-    <table>
-      <thead><tr><th>Rank</th><th>Player</th><th>Kills</th><th>Deaths</th><th>K/D</th><th>ELO</th><th>Ping</th></tr></thead>
-      <tbody id="sbBody"></tbody>
-    </table>
+    <div id="sbWrap">
+      <table>
+        <thead><tr><th>Rank</th><th>Player</th><th>Kills</th><th>Deaths</th><th>K/D</th><th>ELO</th><th>Ping</th></tr></thead>
+        <tbody id="sbBody"></tbody>
+      </table>
+    </div>
   </div>
 </div>
 
@@ -118,10 +179,31 @@
 <div id="pause" class="hidden">
   <div class="pause-card">
     <h2>PAUSED</h2>
-    <p>The match keeps running - bots are still hunting you!</p>
+    <p id="pauseDesc">The match keeps running while paused.</p>
     <button id="btnResume" class="play small">RESUME</button>
+    <button id="btnSwitchTeam" class="ghost big hidden">SWITCH TEAM (M)</button>
     <button id="btnPauseSettings" class="ghost big">&#9881; SETTINGS</button>
     <button id="btnLeave" class="ghost big">LEAVE MATCH</button>
+  </div>
+</div>
+
+<!-- ======================= IN-GAME TEAM SWITCH =================== -->
+<div id="teamModal" class="hidden">
+  <div class="tm-card">
+    <h2>SELECT TEAM</h2>
+    <div class="tp-cols">
+      <button type="button" id="tmPickCT" class="tp-card ct">
+        <div class="tp-title"><span>COUNTER-TERRORISTS</span><b id="tmCTCount">0</b></div>
+        <div id="tmCTList" class="tp-roster"></div>
+        <div class="tm-join">JOIN CT</div>
+      </button>
+      <button type="button" id="tmPickT" class="tp-card t">
+        <div class="tp-title"><span>TERRORISTS</span><b id="tmTCount">0</b></div>
+        <div id="tmTList" class="tp-roster"></div>
+        <div class="tm-join">JOIN T</div>
+      </button>
+    </div>
+    <button id="btnTmClose" class="ghost big">CANCEL</button>
   </div>
 </div>
 
