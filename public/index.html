@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DUST 1.6 ARENA - Multiplayer FFA FPS</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23f2a21f'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23111' stroke-width='3'/%3E%3Cpath d='M16 2v8M16 22v8M2 16h8M22 16h8' stroke='%23111' stroke-width='3'/%3E%3C/svg%3E">
+<script type="importmap">
+{ "imports": { "three": "/vendor/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas id="game" tabindex="0"></canvas>
+
+<!-- ============================ LOBBY ============================ -->
+<div id="lobby">
+  <div class="lobby-grid">
+    <section class="panel left">
+      <div class="logo">
+        <div class="logo-top">DUST <span>1.6</span></div>
+        <div class="logo-bot">ARENA</div>
+        <div class="logo-sub">Free-For-All &bull; Shared live server &bull; Dust 2 desert</div>
+      </div>
+
+      <label class="lbl" for="nick">NICKNAME</label>
+      <input id="nick" type="text" maxlength="16" placeholder="Enter your name" autocomplete="off" spellcheck="false">
+
+      <div class="skin-row">
+        <div class="skin-col">
+          <div class="lbl">OUTFIT: <b id="skinName"></b></div>
+          <div id="skins" class="skins"></div>
+        </div>
+        <canvas id="skinPreview" width="220" height="280"></canvas>
+      </div>
+
+      <button id="btnPlay" class="play">ENTER MATCH</button>
+      <div class="row-between">
+        <div id="online" class="online">Connecting...</div>
+        <button id="btnSettingsLobby" class="ghost">&#9881; SETTINGS</button>
+      </div>
+
+      <div class="keys">
+        <div><b>WASD</b> move</div><div><b>MOUSE</b> aim</div><div><b>SPACE</b> jump</div><div><b>SHIFT</b> walk</div>
+        <div><b>C / CTRL</b> crouch</div><div><b>L-CLICK</b> shoot</div><div><b>R-CLICK</b> scope / stab</div><div><b>R</b> reload</div>
+        <div><b>1-5 / WHEEL</b> weapons</div><div><b>Q</b> last weapon</div><div><b>TAB</b> scoreboard</div><div><b>Y / ENTER</b> chat</div>
+      </div>
+    </section>
+
+    <section class="panel right">
+      <h2>GLOBAL TOP 15</h2>
+      <table class="lb">
+        <thead><tr><th>#</th><th>Rank</th><th>Player</th><th>Kills</th><th>K/D</th><th>HS</th><th>ELO</th></tr></thead>
+        <tbody id="lbBody"></tbody>
+      </table>
+      <div class="ranks-legend">
+        <div>Kill +20 ELO (+5 HS, +10 knife) &nbsp;|&nbsp; Death -12 ELO</div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- ============================ HUD ============================== -->
+<div id="hud" class="hidden">
+  <canvas id="radar" width="180" height="180"></canvas>
+  <div id="pingBox">PING <span id="pingVal">0 ms</span></div>
+  <div id="killfeed"></div>
+
+  <div id="crosshair">
+    <i id="chT"></i><i id="chB"></i><i id="chL"></i><i id="chR"></i>
+  </div>
+  <div id="hitmarker" class="hitmarker"><i></i><i></i><i></i><i></i></div>
+  <div id="popup" class="popup"></div>
+  <div id="eloPop"></div>
+
+  <div id="scope" class="hidden"><div class="vline"></div><div class="hline"></div><div class="dot"></div></div>
+  <div id="hurt"></div>
+  <div id="hurtDirWrap"><div id="hurtDir"></div></div>
+  <div id="prot" class="hidden">SPAWN PROTECTION</div>
+
+  <div id="chatBox" class="">
+    <button id="chatToggle" title="Collapse chat">CHAT</button>
+    <div id="chatLog"></div>
+    <input id="chatInput" class="hidden" maxlength="120" placeholder="Say something... (Enter to send)" autocomplete="off">
+  </div>
+
+  <div id="hpBox" class="stat">
+    <div class="hp"><span class="ico">+</span><span id="hpVal">100</span></div>
+    <div class="arm"><span class="ico">&#128737;</span><span id="armVal">100</span></div>
+  </div>
+
+  <div id="ammoBox" class="stat right">
+    <div class="ammo"><span id="ammoMag">30</span><em>|</em><span id="ammoRes">90</span></div>
+    <div id="wepName" class="wname">AK-47</div>
+    <div id="slots"></div>
+  </div>
+
+  <div id="killcam" class="hidden">
+    <div class="kc-title">ELIMINATED</div>
+    <div id="kcWho"></div>
+    <div id="kcWith"></div>
+    <div id="kcDelta"></div>
+    <div class="kc-bar"><div id="kcBar"></div></div>
+    <div class="kc-sub">Respawning...</div>
+  </div>
+
+  <div id="scoreboard" class="hidden">
+    <h3>SCOREBOARD</h3>
+    <div id="sbInfo"></div>
+    <table>
+      <thead><tr><th>Rank</th><th>Player</th><th>Kills</th><th>Deaths</th><th>K/D</th><th>ELO</th><th>Ping</th></tr></thead>
+      <tbody id="sbBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<!-- ============================ PAUSE ============================ -->
+<div id="pause" class="hidden">
+  <div class="pause-card">
+    <h2>PAUSED</h2>
+    <p>The match keeps running - bots are still hunting you!</p>
+    <button id="btnResume" class="play small">RESUME</button>
+    <button id="btnPauseSettings" class="ghost big">&#9881; SETTINGS</button>
+    <button id="btnLeave" class="ghost big">LEAVE MATCH</button>
+  </div>
+</div>
+
+<!-- ============================ SETTINGS ========================== -->
+<div id="settings" class="hidden">
+  <div class="settings-card">
+    <h2>SETTINGS</h2>
+    <div class="set-grid">
+      <label>Mouse sensitivity <span id="setSensVal"></span></label>
+      <input id="setSens" type="range" min="0.2" max="3" step="0.05">
+      <label>Field of view <span id="setFovVal"></span></label>
+      <input id="setFov" type="range" min="60" max="110" step="1">
+      <label>Master volume <span id="setVolVal"></span></label>
+      <input id="setVol" type="range" min="0" max="100" step="1">
+      <h4>CROSSHAIR</h4><span></span>
+      <label>Color</label>
+      <input id="setChColor" type="color">
+      <label>Size <span id="setChSizeVal"></span></label>
+      <input id="setChSize" type="range" min="3" max="24" step="1">
+      <label>Gap <span id="setChGapVal"></span></label>
+      <input id="setChGap" type="range" min="0" max="16" step="1">
+      <label>Thickness <span id="setChThickVal"></span></label>
+      <input id="setChThick" type="range" min="1" max="5" step="1">
+    </div>
+    <div class="ch-preview"><div class="ch-demo"><i></i><i></i><i></i><i></i></div></div>
+    <button id="btnSettingsClose" class="play small">DONE</button>
+  </div>
+</div>
+
+<div id="netmsg" class="hidden"></div>
+
+<noscript><div style="position:fixed;inset:0;display:grid;place-items:center;background:#000;color:#fff">JavaScript is required.</div></noscript>
+<script type="module" src="/js/game.js"></script>
+</body>
+</html>

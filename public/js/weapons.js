@@ -1,0 +1,317 @@
+// ============================================================================
+//  weapons.js - weapon stats (shared with the server), rank tiers, killfeed
+//  icons, low-poly 3D gun models and the first-person ViewModel animator.
+//  The stat tables are pure data; THREE is always passed in by the caller.
+// ============================================================================
+
+export const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife"];
+
+function pattern(n, p0, p1, yawAmp, seedShift) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const t = i / Math.max(1, n - 1);
+    const p = p0 + (p1 - p0) * Math.pow(t, 0.7);
+    // spray drifts left, then sweeps right, then wobbles (classic "S" pattern)
+    const y = yawAmp * (Math.sin(i * 0.55 + seedShift) * (0.4 + t) + (t > 0.35 && t < 0.7 ? 0.9 : -0.2));
+    out.push({ p, y });
+  }
+  return out;
+}
+
+export const WEAPONS = {
+  ak47: {
+    id: "ak47", slot: 1, name: "AK-47", mag: 30, reserve: 90, rpm: 600, auto: true, reload: 2.2, speed: 0.9,
+    dmg: 36, hs: 108, armorPen: 0.65, range: 300,
+    spreadStand: 0.0022, spreadMove: 0.032, spreadAir: 0.09, spreadPerShot: 0.0042, spreadMax: 0.05, freeShots: 2, crouchMul: 0.55,
+    recoil: pattern(30, 0.0175, 0.0085, 0.0062, 0.4), recoilRecover: 6.5, kickBack: 0.045, color: 0xffb02e,
+  },
+  m4a1: {
+    id: "m4a1", slot: 2, name: "M4A1", mag: 30, reserve: 90, rpm: 666, auto: true, reload: 2.0, speed: 0.92,
+    dmg: 30, hs: 85, armorPen: 0.7, range: 300,
+    spreadStand: 0.0018, spreadMove: 0.028, spreadAir: 0.08, spreadPerShot: 0.0026, spreadMax: 0.035, freeShots: 3, crouchMul: 0.55,
+    recoil: pattern(30, 0.0115, 0.0062, 0.0032, 1.3), recoilRecover: 8, kickBack: 0.03, color: 0xffd35a,
+  },
+  awp: {
+    id: "awp", slot: 3, name: "AWP", mag: 10, reserve: 30, rpm: 43, auto: false, reload: 3.0, speed: 0.8,
+    dmg: 115, hs: 300, armorPen: 1.0, range: 400, interval: 1.4,
+    spreadStand: 0.045, spreadMove: 0.11, spreadAir: 0.2, spreadPerShot: 0, spreadMax: 0.2, freeShots: 0, crouchMul: 0.7,
+    scopedSpread: 0.0006, scopedMove: 0.07,
+    recoil: [{ p: 0.05, y: 0.004 }], recoilRecover: 4, kickBack: 0.16, zoom: [1, 2.5, 5], color: 0xfff1a0,
+  },
+  deagle: {
+    id: "deagle", slot: 4, name: "Desert Eagle", mag: 7, reserve: 35, rpm: 250, auto: false, reload: 1.8, speed: 0.96,
+    dmg: 52, hs: 130, armorPen: 0.8, range: 300,
+    spreadStand: 0.003, spreadMove: 0.04, spreadAir: 0.1, spreadPerShot: 0.014, spreadMax: 0.05, freeShots: 1, crouchMul: 0.6,
+    recoil: [{ p: 0.038, y: 0.006 }], recoilRecover: 7, kickBack: 0.1, color: 0xffcf5a,
+  },
+  knife: {
+    id: "knife", slot: 5, name: "Combat Knife", mag: 0, reserve: 0, rpm: 140, auto: false, reload: 0, speed: 1.12,
+    dmg: 45, hs: 45, armorPen: 1, range: 2.6, melee: true, interval: 0.45,
+    stabDmg: 90, stabBack: 150, stabInterval: 1.0, stabDelay: 0.25, backstabCos: 0.35,
+    spreadStand: 0, spreadMove: 0, spreadAir: 0, spreadPerShot: 0, spreadMax: 0, freeShots: 0, crouchMul: 1,
+    recoil: [{ p: 0, y: 0 }], recoilRecover: 8, kickBack: 0, color: 0xffffff,
+  },
+};
+for (const w of Object.values(WEAPONS)) if (!w.interval) w.interval = 60 / w.rpm;
+
+export const SKINS = [
+  { name: "Desert Tan", color: 0xd2b27a, dark: 0x8a6c3b },
+  { name: "Cobalt Blue", color: 0x2f6fe0, dark: 0x1a3f8a },
+  { name: "Crimson Red", color: 0xd8333a, dark: 0x8a1a22 },
+  { name: "Toxic Green", color: 0x4ed13b, dark: 0x2a7a1f },
+  { name: "Gold Elite", color: 0xf2c230, dark: 0xa07a10 },
+  { name: "Shadow Black", color: 0x34343e, dark: 0x15151a },
+];
+
+export const RANKS = [
+  { name: "Silver I", min: 0, color: "#b8c0c8" },
+  { name: "Silver Elite", min: 900, color: "#d0d8e0" },
+  { name: "Gold Nova", min: 1100, color: "#f2c230" },
+  { name: "Master Guardian", min: 1300, color: "#6fc3ff" },
+  { name: "Legendary Eagle", min: 1550, color: "#b78cff" },
+  { name: "Supreme Master", min: 1850, color: "#ff8a3d" },
+  { name: "Global Elite", min: 2200, color: "#ff4d4d" },
+  { name: "Dust Legend", min: 2700, color: "#ffe066" },
+];
+export function rankIndex(elo) {
+  let idx = 0;
+  for (let i = 0; i < RANKS.length; i++) if (elo >= RANKS[i].min) idx = i;
+  return idx;
+}
+
+// Killfeed / HUD icons: simple inline SVG silhouettes (viewBox 48x16)
+export const WEAPON_ICONS = {
+  ak47: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M1 7h8l2-2h9l1 1h10l2-1h5v2h-4l-1 1H22l-2 1h-3l-1 4h-3l1-4H8L5 11H1z"/></svg>',
+  m4a1: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M1 6h9l1-2h6l1 2h14v2H20l-1 1h-3l-1 5h-3l1-5H9l-2 3H1z M32 6h14v2H32z"/></svg>',
+  awp: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M0 8h12l1-1h12l1-2h6l1 2h14v2H33l-1 1H14l-1 3h-3l1-3H5L3 12H0z"/></svg>',
+  deagle: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M14 4h24v4H25l-2 1h-4l-1 5h-5l1-5h-2z"/></svg>',
+  knife: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M3 11 28 3l9 2 8 3-10 1-8 3H20l-3 1H5z"/></svg>',
+  fall: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M20 2h8v4l4 6h-6v2h-4v-2h-6l4-6z"/></svg>',
+};
+export const HEADSHOT_ICON = '<svg class="wicon hs" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="8" r="1.8" fill="currentColor"/><path d="M8 0v4M8 12v4M0 8h4M12 8h4" stroke="currentColor" stroke-width="1.5"/></svg>';
+
+// ----------------------------------------------------------------------------
+//  3D models (low poly, stylized, with an inverted-hull cartoon outline)
+// ----------------------------------------------------------------------------
+const outlineMats = new Map();
+function outlineMat(THREE) {
+  if (!outlineMats.has(THREE)) outlineMats.set(THREE, new THREE.MeshBasicMaterial({ color: 0x120c06, side: THREE.BackSide }));
+  return outlineMats.get(THREE);
+}
+
+export function mkBox(THREE, w, h, l, color, x = 0, y = 0, z = 0, opt = {}) {
+  const g = new THREE.Group();
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, l), new THREE.MeshLambertMaterial({ color, flatShading: true }));
+  g.add(m);
+  if (!opt.noOutline) {
+    const t = opt.outline || 0.012;
+    g.add(new THREE.Mesh(new THREE.BoxGeometry(w + t, h + t, l + t), outlineMat(THREE)));
+  }
+  g.position.set(x, y, z);
+  if (opt.rx) g.rotation.x = opt.rx;
+  if (opt.ry) g.rotation.y = opt.ry;
+  if (opt.rz) g.rotation.z = opt.rz;
+  g.userData.mesh = m;
+  return g;
+}
+function mkCyl(THREE, r, len, color, x, y, z, seg = 8) {
+  const g = new THREE.Group();
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, seg), new THREE.MeshLambertMaterial({ color, flatShading: true }));
+  m.rotation.x = Math.PI / 2;
+  g.add(m);
+  const o = new THREE.Mesh(new THREE.CylinderGeometry(r + 0.006, r + 0.006, len + 0.006, seg), outlineMat(THREE));
+  o.rotation.x = Math.PI / 2;
+  g.add(o);
+  g.position.set(x, y, z);
+  return g;
+}
+
+// Builds a gun along -Z (barrel forward), grip near origin. Returns {group, muzzle:Vector3, parts}
+export function buildGunModel(THREE, id) {
+  const g = new THREE.Group();
+  const parts = {};
+  let muzzleZ = -0.7;
+  const METAL = 0x2c2f36, DARK = 0x1a1c20, WOOD = 0x9a5a22, WOOD2 = 0x7a431a;
+  if (id === "ak47") {
+    g.add(mkBox(THREE, 0.07, 0.1, 0.46, METAL, 0, 0, -0.12));
+    g.add(mkBox(THREE, 0.04, 0.04, 0.4, DARK, 0, 0.015, -0.52));
+    g.add(mkBox(THREE, 0.065, 0.06, 0.26, WOOD, 0, -0.025, -0.4));
+    g.add(mkBox(THREE, 0.055, 0.12, 0.3, WOOD2, 0, -0.01, 0.26, { rx: -0.08 }));
+    g.add(mkBox(THREE, 0.045, 0.13, 0.055, WOOD2, 0, -0.11, 0.05, { rx: 0.25 }));
+    const mag = mkBox(THREE, 0.05, 0.2, 0.08, 0x3a3226, 0, -0.14, -0.14, { rx: 0.35 });
+    g.add(mag); parts.mag = mag;
+    g.add(mkBox(THREE, 0.02, 0.04, 0.02, DARK, 0, 0.08, -0.62));
+    g.add(mkBox(THREE, 0.03, 0.03, 0.05, DARK, 0, 0.075, -0.04));
+    muzzleZ = -0.75;
+  } else if (id === "m4a1") {
+    g.add(mkBox(THREE, 0.07, 0.1, 0.42, 0x3a3d45, 0, 0, -0.1));
+    g.add(mkBox(THREE, 0.065, 0.065, 0.3, DARK, 0, 0.0, -0.42));
+    g.add(mkBox(THREE, 0.03, 0.03, 0.22, METAL, 0, 0.01, -0.68));
+    g.add(mkBox(THREE, 0.05, 0.1, 0.26, DARK, 0, -0.01, 0.24, { rx: -0.05 }));
+    g.add(mkBox(THREE, 0.045, 0.13, 0.055, DARK, 0, -0.11, 0.05, { rx: 0.25 }));
+    const mag = mkBox(THREE, 0.05, 0.18, 0.07, 0x1d1f23, 0, -0.14, -0.12, { rx: 0.1 });
+    g.add(mag); parts.mag = mag;
+    g.add(mkBox(THREE, 0.04, 0.05, 0.16, METAL, 0, 0.075, -0.1));   // carry handle
+    g.add(mkBox(THREE, 0.02, 0.035, 0.02, METAL, 0, 0.09, -0.72));
+    muzzleZ = -0.82;
+  } else if (id === "awp") {
+    g.add(mkBox(THREE, 0.07, 0.1, 0.5, 0x3d5a3a, 0, 0, -0.1));
+    g.add(mkCyl(THREE, 0.018, 0.9, DARK, 0, 0.015, -0.78));
+    g.add(mkBox(THREE, 0.06, 0.14, 0.42, 0x3d5a3a, 0, -0.01, 0.34, { rx: -0.05 }));
+    g.add(mkBox(THREE, 0.04, 0.12, 0.05, DARK, 0, -0.1, 0.06, { rx: 0.2 }));
+    g.add(mkCyl(THREE, 0.035, 0.34, 0x181a1f, 0, 0.1, -0.12));
+    g.add(mkCyl(THREE, 0.045, 0.07, 0x0b0c0e, 0, 0.1, -0.31));
+    g.add(mkCyl(THREE, 0.045, 0.07, 0x0b0c0e, 0, 0.1, 0.07));
+    const bolt = mkBox(THREE, 0.1, 0.025, 0.025, 0xaaaaaa, 0.055, 0.03, 0.1);
+    g.add(bolt); parts.bolt = bolt;
+    g.add(mkBox(THREE, 0.04, 0.1, 0.06, DARK, 0, -0.1, -0.1));
+    muzzleZ = -1.25;
+  } else if (id === "deagle") {
+    g.add(mkBox(THREE, 0.05, 0.075, 0.34, 0xc9ced6, 0, 0.02, -0.12));
+    g.add(mkBox(THREE, 0.052, 0.04, 0.3, 0x8d939c, 0, -0.03, -0.12));
+    g.add(mkBox(THREE, 0.045, 0.14, 0.07, 0x20232a, 0, -0.1, 0.06, { rx: 0.22 }));
+    g.add(mkBox(THREE, 0.02, 0.025, 0.02, DARK, 0, 0.065, -0.27));
+    g.add(mkBox(THREE, 0.02, 0.025, 0.02, DARK, 0, 0.065, 0.03));
+    muzzleZ = -0.3;
+  } else {
+    // knife
+    g.add(mkBox(THREE, 0.012, 0.07, 0.3, 0xe5ecf2, 0, 0.0, -0.22, { rx: 0 }));
+    g.add(mkBox(THREE, 0.012, 0.018, 0.2, 0xb4bec8, 0, 0.032, -0.2));
+    g.add(mkBox(THREE, 0.045, 0.1, 0.02, 0x222222, 0, 0, -0.06));
+    g.add(mkBox(THREE, 0.034, 0.04, 0.15, 0x2b1d12, 0, 0, 0.03));
+    muzzleZ = -0.4;
+  }
+  return { group: g, muzzle: new THREE.Vector3(0, 0.02, muzzleZ), parts };
+}
+
+// ----------------------------------------------------------------------------
+//  First person view model (arms + gun) with bob, sway, recoil and reload anims
+// ----------------------------------------------------------------------------
+export class ViewModel {
+  constructor(THREE, scene, skinColor, flashTex) {
+    this.THREE = THREE;
+    this.root = new THREE.Group();
+    scene.add(this.root);
+    this.models = {};
+    this.current = null;
+    this.id = null;
+    this.t = 0;
+    this.bob = 0;
+    this.kick = 0;         // z recoil
+    this.kickRot = 0;      // x rotation recoil
+    this.swayX = 0; this.swayY = 0;
+    this.reloadT = -1; this.reloadDur = 1;
+    this.drawT = 1;
+    this.slashT = -1; this.slashKind = "slash"; this.slashDur = 0.3;
+    this.flashT = 0;
+    const skin = 0xf0c090;
+    for (const id of WEAPON_ORDER) {
+      const holder = new THREE.Group();
+      const gun = buildGunModel(THREE, id);
+      holder.add(gun.group);
+      // arms
+      const rArm = mkBox(THREE, 0.085, 0.085, 0.5, skinColor, 0.05, -0.16, 0.34, { rx: -0.35, ry: -0.12 });
+      const rHand = mkBox(THREE, 0.075, 0.08, 0.1, skin, 0.0, -0.06, 0.07);
+      holder.add(rArm, rHand);
+      if (id !== "knife" && id !== "deagle") {
+        const lz = id === "awp" ? -0.4 : -0.36;
+        const lArm = mkBox(THREE, 0.085, 0.085, 0.55, skinColor, -0.17, -0.2, lz + 0.35, { rx: -0.18, ry: 0.4 });
+        const lHand = mkBox(THREE, 0.075, 0.08, 0.1, skin, -0.035, -0.05, lz);
+        holder.add(lArm, lHand);
+      } else if (id === "deagle") {
+        const lHand = mkBox(THREE, 0.075, 0.08, 0.1, skin, -0.01, -0.09, 0.08);
+        holder.add(lHand);
+      }
+      const flash = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.42, 0.42),
+        new THREE.MeshBasicMaterial({ map: flashTex, transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending })
+      );
+      flash.position.copy(gun.muzzle); flash.position.z -= 0.04; flash.visible = false; flash.renderOrder = 10;
+      holder.add(flash);
+      holder.userData = { gun, flash };
+      holder.visible = false;
+      this.root.add(holder);
+      this.models[id] = holder;
+    }
+  }
+
+  setWeapon(id) {
+    if (this.id === id) return;
+    if (this.current) this.current.visible = false;
+    this.id = id;
+    this.current = this.models[id];
+    this.current.visible = true;
+    this.drawT = 0;
+    this.reloadT = -1; this.slashT = -1;
+  }
+  setVisible(v) { this.root.visible = v; }
+  fire(weapon) {
+    const w = WEAPONS[weapon];
+    this.kick = Math.min(this.kick + w.kickBack, w.kickBack * 2.2);
+    this.kickRot = Math.min(this.kickRot + w.kickBack * 5, 0.5);
+    this.flashT = 0.055;
+    const f = this.current.userData.flash;
+    f.visible = true; f.rotation.z = Math.random() * 6.28; f.scale.setScalar(0.8 + Math.random() * 0.6);
+  }
+  startReload(dur) { this.reloadT = 0; this.reloadDur = dur; }
+  cancelReload() { this.reloadT = -1; }
+  slash(kind) { this.slashKind = kind; this.slashT = 0; this.slashDur = kind === "stab" ? 0.5 : 0.3; }
+
+  update(dt, s) {
+    const T = this.THREE;
+    this.t += dt;
+    const sp = Math.min(1, s.speed / 7);
+    if (s.onGround) this.bob += dt * (6 + sp * 8) * (s.crouch ? 0.7 : 1) * (sp > 0.05 ? 1 : 0.25);
+    const bobAmt = (s.onGround ? 1 : 0.2) * (0.004 + sp * 0.012);
+    const bx = Math.sin(this.bob) * bobAmt;
+    const by = Math.abs(Math.cos(this.bob)) * bobAmt * 0.9;
+
+    // sway follows mouse movement
+    this.swayX += (-s.lookDX * 0.0006 - this.swayX) * Math.min(1, dt * 10);
+    this.swayY += (s.lookDY * 0.0006 - this.swayY) * Math.min(1, dt * 10);
+    const swx = Math.max(-0.05, Math.min(0.05, this.swayX)), swy = Math.max(-0.05, Math.min(0.05, this.swayY));
+
+    this.kick += (0 - this.kick) * Math.min(1, dt * 14);
+    this.kickRot += (0 - this.kickRot) * Math.min(1, dt * 12);
+
+    let px = 0.2 + bx + swx, py = -0.2 + by + swy - (s.crouch ? 0.01 : 0), pz = -0.42 + this.kick;
+    let rx = this.kickRot, ry = 0, rz = 0;
+    if (s.airborne) { py += 0.012; }
+
+    // draw animation
+    if (this.drawT < 1) {
+      this.drawT = Math.min(1, this.drawT + dt / 0.35);
+      const e = 1 - Math.pow(1 - this.drawT, 3);
+      py -= (1 - e) * 0.35; rx -= (1 - e) * 0.8;
+    }
+    // reload animation: dip, tilt, mag swap wobble
+    if (this.reloadT >= 0) {
+      this.reloadT += dt;
+      const k = Math.min(1, this.reloadT / this.reloadDur);
+      const env = k < 0.15 ? k / 0.15 : k > 0.85 ? (1 - k) / 0.15 : 1;
+      py -= 0.12 * env; rx += 0.55 * env; rz += -0.5 * env; px -= 0.03 * env;
+      const mag = this.current.userData.gun.parts.mag;
+      if (mag) mag.position.y = -0.14 - (k > 0.3 && k < 0.5 ? Math.sin((k - 0.3) / 0.2 * Math.PI) * 0.18 : 0);
+      if (this.reloadT >= this.reloadDur) this.reloadT = -1;
+    }
+    // knife swing
+    if (this.slashT >= 0) {
+      this.slashT += dt;
+      const k = Math.min(1, this.slashT / this.slashDur);
+      const s2 = Math.sin(k * Math.PI);
+      if (this.slashKind === "slash") { rz += (k - 0.5) * -2.4; px += (0.5 - k) * 0.25; pz -= s2 * 0.12; ry += (k - 0.5) * 0.9; }
+      else { pz -= s2 * 0.45; py += s2 * 0.05; rx -= s2 * 0.25; }
+      if (k >= 1) this.slashT = -1;
+    }
+    // scope hides the model
+    this.root.visible = !s.hidden;
+
+    // muzzle flash timer
+    if (this.flashT > 0) {
+      this.flashT -= dt;
+      if (this.flashT <= 0) this.current.userData.flash.visible = false;
+    }
+    this.root.position.set(px, py, pz);
+    this.root.rotation.set(rx, ry, rz);
+  }
+}
