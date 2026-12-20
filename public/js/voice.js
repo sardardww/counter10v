@@ -39,6 +39,11 @@ export class VoiceChat {
     this.pttChannel = "";          // "" | "all" | "team"
     this.activeChannel = "";       // effective channel currently transmitting
     this.joined = false;
+    this.testingMic = false;
+    this.micLevel = 0;             // 0..1 live RMS voice level
+    this._analyser = null;
+    this._analyserBuf = null;
+    this._meterRaf = 0;
 
     // Hidden container for remote <audio> elements
     this.container = document.createElement("div");
@@ -166,6 +171,7 @@ export class VoiceChat {
       this.micBaseTrack = stream.getAudioTracks()[0] || null;
       if (this.micBaseTrack) {
         this.micBaseTrack.enabled = true;
+        this._setupAnalyser(stream);
         for (const peer of this.peers.values()) this._attachMicToPeer(peer);
       }
       this.micPrompting = false;
@@ -235,6 +241,51 @@ export class VoiceChat {
     for (const p of this.peers.values()) {
       if (p.audio) p.audio.volume = this.voiceVol;
     }
+  }
+
+  async toggleMicTest() {
+    if (this.testingMic) {
+      this.testingMic = false;
+      if (this.onUIUpdate) this.onUIUpdate();
+      return false;
+    }
+    const ok = await this.ensureMic();
+    if (!ok) return false;
+    this.testingMic = true;
+    if (this.onUIUpdate) this.onUIUpdate();
+    return true;
+  }
+
+  _setupAnalyser(stream) {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC || this._analyser) return;
+      const ctx = new AC();
+      const src = ctx.createMediaStreamSource(stream);
+      const an = ctx.createAnalyser();
+      an.fftSize = 256;
+      an.smoothingTimeConstant = 0.72;
+      src.connect(an);
+      this._analyser = an;
+      this._analyserBuf = new Uint8Array(an.frequencyBinCount);
+      const sample = () => {
+        this._meterRaf = requestAnimationFrame(sample);
+        if (!this._analyser || (!this.activeChannel && !this.testingMic)) {
+          this.micLevel = this.micLevel * 0.8;
+          return;
+        }
+        if (ctx.state === "suspended") ctx.resume().catch(() => {});
+        this._analyser.getByteTimeDomainData(this._analyserBuf);
+        let sum = 0;
+        for (let i = 0; i < this._analyserBuf.length; i++) {
+          const v = (this._analyserBuf[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / this._analyserBuf.length);
+        this.micLevel = Math.min(1, rms * 4.2);
+      };
+      sample();
+    } catch (e) { /* ignore analyser errors */ }
   }
 
   refreshTeams() {

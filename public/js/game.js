@@ -1,7 +1,9 @@
 // ============================================================================
-//  game.js - COUNTER 10V / CS2 DUST ARENA client: Three.js scene, FPS physics,
-//  CS2 Bomb Defusal mode, Spectator Cam, WebRTC Voice Chat (Team + All/Enemy),
-//  mandatory nickname entry, networking, interpolation, HUD, and lobby.
+//  game.js - COUNTER 10V / CS2 PANORAMA TACTICAL ARENA
+//  * Three.js Dust II FPS engine, CS2 Bomb Defusal (MR12), Spectator Cam
+//  * CS2 Panorama UI: Alive Pips, Bottom-Center Kill Cards, Quick Loadout [B],
+//    Invite Link Deep-Linking, Interactive 3D Operator Showcase with Inertia
+//  * WebRTC Voice Chat (Hold V = All/Enemies, Hold T = Team) + Live Mic Meter
 // ============================================================================
 import * as THREE from "three";
 import { io } from "/vendor/socket.io.esm.min.js";
@@ -23,9 +25,15 @@ const lerpAngle = (a, b, t) => { let d = ((b - a + Math.PI * 3) % (Math.PI * 2))
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const hex = (n) => "#" + n.toString(16).padStart(6, "0");
 const isTeamMode = (m) => m === "bomb" || m === "tdm";
+const MODE_LABELS = {
+  bomb: "CS2 Bomb Defusal • MR12",
+  tdm: "Team Deathmatch • CT vs T",
+  ffa: "Free-For-All • Solo PvP",
+  bots: "Bot Practice • AI Warmup",
+};
 
 // ----------------------------------------------------------------------------
-//  settings (persisted)
+//  settings (persisted) + URL mode deep-link (?mode=bomb)
 // ----------------------------------------------------------------------------
 const DEFAULTS = {
   sens: 1, fov: 85, volume: 70, voiceVol: 90,
@@ -36,6 +44,11 @@ let settings = { ...DEFAULTS };
 try { settings = { ...DEFAULTS, ...JSON.parse(localStorage.getItem("dust16.settings") || "{}") }; } catch (e) { /* ignore */ }
 const saveSettings = () => { try { localStorage.setItem("dust16.settings", JSON.stringify(settings)); } catch (e) { /* ignore */ } };
 try { const old = localStorage.getItem("dust16.nick"); if (old && !settings.name) settings.name = old; } catch (e) { /* ignore */ }
+
+try {
+  const urlMode = new URLSearchParams(location.search).get("mode") || location.hash.replace("#", "");
+  if (["bomb", "tdm", "ffa", "bots"].includes(urlMode)) settings.cs2Mode = urlMode;
+} catch (e) { /* ignore */ }
 
 // ----------------------------------------------------------------------------
 //  renderer / scene
@@ -160,8 +173,9 @@ const S = {
   bomb: null, bombRecvAt: 0, hasBomb: false,
   isPlanting: false, isDefusing: false, plantKeyStep: 0, nextPlantBeepAt: 0, nextC4BeepAt: 0, nextDefuseSfxAt: 0,
   specIdx: 0, specTargetId: 0, shake: 0,
-  teamModalOpen: false, roster: new Map(), clockOff: 0, clockInit: false,
-  kills: 0, deaths: 0, multi: 0, lastKillT: 0, hsStreak: 0,
+  teamModalOpen: false, buyModalOpen: false, lastFocusEl: null,
+  roster: new Map(), clockOff: 0, clockInit: false,
+  kills: 0, deaths: 0, multi: 0, lastKillT: 0, hsStreak: 0, roundKills: [],
   chatOpen: false, chatTeamOnly: false, ping: 0, lastSnapFlags: 0,
   sbShown: false, lastPopT: 0, lobbyInfo: { humans: 0, bots: 0, top: [], modes: null },
 };
@@ -179,7 +193,7 @@ let socket = null;
 let lastStateSend = 0;
 
 // ----------------------------------------------------------------------------
-//  Voice Chat Manager
+//  Voice Chat Manager (Discord-style Overlay + Live Mic Meter)
 // ----------------------------------------------------------------------------
 const voice = new VoiceChat({
   getSocket: () => socket,
@@ -194,43 +208,55 @@ voice.setVolume((settings.voiceVol ?? 90) / 100);
 
 function updateVoiceUI() {
   const modeBtn = $("btnVoiceMode");
+  const modeTxt = $("voiceModeText");
   const muteBtn = $("btnVoiceMute");
   const pauseMicBtn = $("btnPauseMic");
   const hintEl = $("voiceHint");
   const spkBox = $("voiceSpeakers");
   const enableMicBtn = $("btnEnableMic");
+  const lobbyMicBtn = $("btnLobbyMic");
+  const lobbyMicLbl = $("lobbyMicLabel");
 
   if (enableMicBtn) {
     enableMicBtn.textContent = voice.micBaseTrack
       ? "✓ MICROPHONE READY"
       : voice.micPrompting
         ? "ALLOW IN BROWSER..."
-        : "🎤 ALLOW MICROPHONE";
+        : "ALLOW MICROPHONE";
   }
 
-  if (!modeBtn) return;
+  if (lobbyMicBtn && lobbyMicLbl) {
+    lobbyMicBtn.classList.toggle("live", voice.testingMic);
+    lobbyMicLbl.textContent = voice.testingMic
+      ? "SPEAK NOW..."
+      : voice.micBaseTrack
+        ? "MIC READY"
+        : "MIC TEST";
+  }
+
+  if (!modeBtn || !modeTxt) return;
   modeBtn.classList.remove("talk-all", "talk-team", "muted");
   muteBtn.classList.toggle("muted", voice.deafened);
   muteBtn.innerHTML = voice.deafened ? "&#128263;" : "&#128266;";
 
   const teamCapable = isTeamMode(S.mode);
   if (voice.deafened) {
-    modeBtn.textContent = "🔇 VOICE CHAT MUTED";
+    modeTxt.textContent = "VOICE MUTED [N]";
     modeBtn.classList.add("muted");
     hintEl.textContent = "Press [N] or click speaker to unmute";
   } else if (voice.activeChannel === "all") {
-    modeBtn.textContent = "🔊 LIVE: ALL + ENEMIES!";
+    modeTxt.textContent = "LIVE: ALL + ENEMIES";
     modeBtn.classList.add("talk-all");
-    hintEl.textContent = voice.openMicMode === "all" ? "Open Mic ALL active ([K] to switch)" : "Everyone & Enemies hear you!";
+    hintEl.textContent = voice.openMicMode === "all" ? "Open Mic ALL active ([K] to cycle)" : "Friends & Enemies hear you";
   } else if (voice.activeChannel === "team") {
-    modeBtn.textContent = "🔊 LIVE: TEAM RADIO";
+    modeTxt.textContent = "LIVE: TEAM RADIO";
     modeBtn.classList.add("talk-team");
-    hintEl.textContent = voice.openMicMode === "team" ? "Open Mic TEAM active ([K] to switch)" : "Only teammates hear you";
+    hintEl.textContent = voice.openMicMode === "team" ? "Open Mic TEAM active ([K] to cycle)" : "Only teammates hear you";
   } else if (voice.openMicMode) {
-    modeBtn.textContent = `🎙 OPEN MIC: ${voice.openMicMode.toUpperCase()}`;
+    modeTxt.textContent = `OPEN MIC: ${voice.openMicMode.toUpperCase()}`;
     hintEl.textContent = "Press [K] to return to Push-To-Talk";
   } else {
-    modeBtn.textContent = teamCapable ? "🎤 PTT (V=ALL / T=TEAM)" : "🎤 PTT (Hold V to Talk)";
+    modeTxt.textContent = teamCapable ? "PTT: [V] ALL • [T] TEAM" : "PTT: HOLD [V] TO TALK";
     hintEl.textContent = voice.micError
       ? voice.micError
       : teamCapable
@@ -246,14 +272,13 @@ function updateVoiceUI() {
         : voice.openMicMode === "team"
           ? "OPEN MIC (TEAM ONLY)"
           : "PUSH-TO-TALK (Hold V=All / T=Team)";
-    pauseMicBtn.textContent = "🎤 MIC: " + modeName;
+    pauseMicBtn.textContent = "MIC MODE: " + modeName;
   }
 
-  // Render live speaker pills
+  // Discord-style live speaker pills
   const pills = [];
   for (const [id, ch] of voice.speakers.entries()) {
     if (!ch || voice.mutedPeers.has(id)) continue;
-    // Hide enemy's "team" channel badge so you don't spy when enemies talk privately
     const isMe = id === S.myId;
     const info = S.roster.get(id);
     const name = isMe ? (S.myName || settings.name || "You") : (info ? info.n : "Player");
@@ -261,12 +286,11 @@ function updateVoiceUI() {
     const sameTeam = !teamCapable || (S.team && spkTeam === S.team);
     if (ch === "team" && !isMe && !sameTeam) continue;
     const isEnemyAll = teamCapable && !isMe && !sameTeam && ch === "all";
-    const tag = isEnemyAll ? "ENEMY • ALL" : ch === "all" ? "ALL" : "TEAM";
-    pills.push(`<div class="vh-pill ${ch}"><span>&#128266;</span><span class="vp-tag">${tag}</span><span>${esc(name)}${isMe ? " (You)" : ""}</span></div>`);
+    const tag = isEnemyAll ? "ENEMY" : ch === "all" ? "ALL" : "TEAM";
+    pills.push(`<div class="vh-pill ${ch}"><span class="vp-dot"></span><span class="vp-tag">${tag}</span><span>${esc(name)}${isMe ? " (You)" : ""}</span></div>`);
   }
   spkBox.innerHTML = pills.join("");
 
-  // Sync 3D overhead voice tags on remote models
   for (const [id, r] of remotes.entries()) {
     const ch = voice.speakers.get(id) || "";
     const sameTeam = !teamCapable || (S.team && r.team === S.team);
@@ -279,11 +303,41 @@ $("btnVoiceMode").addEventListener("click", (e) => { e.stopPropagation(); audio.
 $("btnVoiceMute").addEventListener("click", (e) => { e.stopPropagation(); audio.init(); audio.uiClick(); voice.toggleDeafen(); });
 $("btnPauseMic").addEventListener("click", () => { audio.init(); audio.uiClick(); voice.cycleOpenMic(); });
 $("btnEnableMic").addEventListener("click", async () => { audio.init(); audio.uiClick(); await voice.ensureMic(); });
+$("btnLobbyMic").addEventListener("click", async () => { audio.init(); audio.uiClick(); await voice.toggleMicTest(); });
+
+// ----------------------------------------------------------------------------
+//  Invite Link Copy Helper
+// ----------------------------------------------------------------------------
+async function copyInviteLink(btnEl, labelEl, resetLabel) {
+  audio.init();
+  audio.uiClick();
+  const m = S.playing ? S.mode : selMode;
+  const url = `${location.origin}/?mode=${encodeURIComponent(m)}`;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(url);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = url; document.body.appendChild(ta); ta.select();
+      document.execCommand("copy"); ta.remove();
+    }
+    if (btnEl) btnEl.classList.add("copied");
+    if (labelEl) labelEl.textContent = "✓ LINK COPIED — SEND TO FRIENDS";
+    setTimeout(() => {
+      if (btnEl) btnEl.classList.remove("copied");
+      if (labelEl) labelEl.textContent = resetLabel;
+    }, 2200);
+  } catch (e) {
+    if (labelEl) labelEl.textContent = url;
+  }
+}
+$("btnCopyLink").addEventListener("click", () => copyInviteLink($("btnCopyLink"), $("copyLinkText"), "COPY INVITE LINK"));
+$("btnPauseInvite").addEventListener("click", () => copyInviteLink($("btnPauseInvite"), $("btnPauseInvite"), "COPY INVITE LINK FOR FRIENDS"));
 
 // ----------------------------------------------------------------------------
 //  rank badge SVG
 // ----------------------------------------------------------------------------
-function rankBadge(i, size = 26) {
+function rankBadge(i, size = 24) {
   const c = RANKS[i].color;
   const chev = [1, 2, 1, 2, 3, 3, 2, 3][i];
   let inner = "";
@@ -292,11 +346,11 @@ function rankBadge(i, size = 26) {
   if (i >= 4) inner += `<path d="M6 16 Q2 20 4 27 Q7 22 9 21z M34 16 Q38 20 36 27 Q33 22 31 21z" fill="${c}" opacity=".85"/>`;
   if (i >= 6) inner += `<circle cx="20" cy="17" r="3.2" fill="none" stroke="${c}" stroke-width="1.6"/>`;
   if (i === 7) inner += `<path d="M11 8 l3 4 3-6 3 6 3-6 3 6 3-4 -1 8 h-16z" fill="${c}" stroke="#7a4a00" stroke-width=".8"/>`;
-  return `<svg class="rbadge" width="${size}" height="${size * 1.1}" viewBox="0 0 40 44" title="${RANKS[i].name}"><title>${RANKS[i].name}</title><path d="M20 2 L37 8 V24 Q37 36 20 42 Q3 36 3 24 V8z" fill="#1b1710" stroke="${c}" stroke-width="2.4"/>${inner}</svg>`;
+  return `<svg class="rbadge" width="${size}" height="${size * 1.1}" viewBox="0 0 40 44" title="${RANKS[i].name}"><title>${RANKS[i].name}</title><path d="M20 2 L37 8 V24 Q37 36 20 42 Q3 36 3 24 V8z" fill="#0d131f" stroke="${c}" stroke-width="2.4"/>${inner}</svg>`;
 }
 
 // ----------------------------------------------------------------------------
-//  lobby
+//  lobby + WAI-ARIA RadioGroup keyboard navigation + Interactive 3D Showcase
 // ----------------------------------------------------------------------------
 const nickInput = $("nick");
 nickInput.value = settings.name || "";
@@ -304,10 +358,30 @@ let selSkin = settings.skin | 0;
 let selMode = ["bomb", "tdm", "ffa", "bots"].includes(settings.cs2Mode) ? settings.cs2Mode : "bomb";
 let selTeam = settings.team === "T" ? "T" : "CT";
 
+function sanitizeNickClient(v) {
+  return String(v || "").replace(/[^\p{L}\p{N} _\-.]/gu, "").replace(/\s+/g, " ").trim().slice(0, 16);
+}
+
+function updateNickStatus() {
+  const clean = sanitizeNickClient(nickInput.value);
+  const el = $("nickCount");
+  if (!el) return;
+  if (clean.length >= 2) {
+    el.textContent = `✓ READY (${clean.length}/16)`;
+    el.classList.add("ok");
+    nickInput.removeAttribute("aria-invalid");
+  } else {
+    el.textContent = clean.length === 0 ? "MANDATORY" : "MIN 2 CHARS";
+    el.classList.remove("ok");
+  }
+}
+
 nickInput.addEventListener("input", () => {
   nickInput.classList.remove("invalid");
   $("nickErr").classList.add("hidden");
+  updateNickStatus();
 });
+updateNickStatus();
 
 function fmtTime(ms) {
   const sec = Math.max(0, Math.ceil(ms / 1000));
@@ -326,43 +400,70 @@ function updateLobbyTeamPreview() {
   renderTeamRows($("lobbyTList"), md.T || []);
   const sc = md.score || { CT: 0, T: 0 };
   if (selMode === "bomb") {
-    $("lobbyTdmScore").textContent = `CT ${sc.CT} - ${sc.T} T • ROUND ${md.round || 1} (MR12)`;
+    $("lobbyTdmScore").textContent = `CT ${sc.CT} : ${sc.T} T • R${md.round || 1}`;
   } else {
-    $("lobbyTdmScore").textContent = `CT ${sc.CT} - ${sc.T} T • ${fmtTime(md.remMs ?? 600000)}`;
+    $("lobbyTdmScore").textContent = `CT ${sc.CT} : ${sc.T} T • ${fmtTime(md.remMs ?? 600000)}`;
   }
 }
 
 function updateModeUI() {
   document.querySelectorAll("#modePicker .mode-btn").forEach((b) => {
-    b.classList.toggle("sel", b.dataset.mode === selMode);
+    const active = b.dataset.mode === selMode;
+    b.classList.toggle("sel", active);
+    b.setAttribute("aria-checked", String(active));
+    b.tabIndex = active ? 0 : -1;
   });
   const tm = isTeamMode(selMode);
   $("teamPicker").classList.toggle("hidden", !tm);
   $("skins").classList.toggle("hidden", tm);
   $("skinLbl").innerHTML = tm
-    ? `SIDE GEAR: <b>${selTeam === "CT" ? "Counter-Terrorist" : "Terrorist"}</b>`
-    : `OUTFIT: <b id="skinName">${SKINS[selSkin].name}</b>`;
-  $("teamBtnCT").classList.toggle("sel", selTeam === "CT");
-  $("teamBtnT").classList.toggle("sel", selTeam === "T");
+    ? `FACTION AGENT: <b>${selTeam === "CT" ? "Counter-Terrorist" : "Terrorist"}</b>`
+    : `OPERATOR SKIN: <b id="skinName">${SKINS[selSkin].name}</b>`;
+  const ctSel = selTeam === "CT";
+  $("teamBtnCT").classList.toggle("sel", ctSel);
+  $("teamBtnCT").setAttribute("aria-checked", String(ctSel));
+  $("teamBtnCT").tabIndex = ctSel ? 0 : -1;
+  $("teamBtnT").classList.toggle("sel", !ctSel);
+  $("teamBtnT").setAttribute("aria-checked", String(!ctSel));
+  $("teamBtnT").tabIndex = !ctSel ? 0 : -1;
+  const sub = $("playSubHint");
+  if (sub) sub.textContent = `${MODE_LABELS[selMode] || "CS2 Match"} • Instant Join`;
   updateLobbyTeamPreview();
   rebuildPreview();
 }
 
-document.querySelectorAll("#modePicker .mode-btn").forEach((b) => {
+const modeBtns = [...document.querySelectorAll("#modePicker .mode-btn")];
+modeBtns.forEach((b, idx) => {
   b.addEventListener("click", () => {
     selMode = b.dataset.mode;
     settings.cs2Mode = selMode; saveSettings();
     audio.init(); audio.uiClick();
     updateModeUI();
   });
+  b.addEventListener("keydown", (e) => {
+    if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(e.key)) return;
+    e.preventDefault();
+    const dir = (e.key === "ArrowRight" || e.key === "ArrowDown") ? 1 : -1;
+    const next = modeBtns[(idx + dir + modeBtns.length) % modeBtns.length];
+    next.click();
+    next.focus();
+  });
 });
-$("teamBtnCT").addEventListener("click", () => {
-  selTeam = "CT"; settings.team = "CT"; saveSettings();
-  audio.init(); audio.uiClick(); updateModeUI();
-});
-$("teamBtnT").addEventListener("click", () => {
-  selTeam = "T"; settings.team = "T"; saveSettings();
-  audio.init(); audio.uiClick(); updateModeUI();
+
+[$("teamBtnCT"), $("teamBtnT")].forEach((btn) => {
+  btn.addEventListener("click", () => {
+    selTeam = btn.id === "teamBtnCT" ? "CT" : "T";
+    settings.team = selTeam; saveSettings();
+    audio.init(); audio.uiClick();
+    updateModeUI();
+  });
+  btn.addEventListener("keydown", (e) => {
+    if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(e.key)) return;
+    e.preventDefault();
+    const other = btn.id === "teamBtnCT" ? $("teamBtnT") : $("teamBtnCT");
+    other.click();
+    other.focus();
+  });
 });
 
 function buildSkins() {
@@ -370,46 +471,74 @@ function buildSkins() {
   box.innerHTML = "";
   SKINS.forEach((s, i) => {
     const b = document.createElement("button");
+    b.type = "button";
     b.className = "swatch" + (i === selSkin ? " sel" : "");
-    b.style.background = hex(s.color); b.title = s.name;
-    b.addEventListener("click", () => { selSkin = i; settings.skin = i; saveSettings(); audio.init(); audio.uiClick(); buildSkins(); updateModeUI(); });
+    b.style.background = hex(s.color);
+    b.title = s.name;
+    b.setAttribute("aria-label", s.name);
+    b.addEventListener("click", () => {
+      selSkin = i; settings.skin = i; saveSettings();
+      audio.init(); audio.uiClick();
+      buildSkins(); updateModeUI();
+    });
     box.appendChild(b);
   });
   const sn = $("skinName");
   if (sn) sn.textContent = SKINS[selSkin].name;
 }
 
-// live skin preview (own tiny renderer)
+// Center 3D Operator Showcase with 1:1 Pointer Drag + Momentum Handoff
 const prevCanvas = $("skinPreview");
 const prevRenderer = new THREE.WebGLRenderer({ canvas: prevCanvas, antialias: true, alpha: true });
-prevRenderer.setSize(220, 280, false);
+prevRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+prevRenderer.setSize(310, 390, false);
 const prevScene = new THREE.Scene();
-prevScene.add(new THREE.HemisphereLight(0xffffff, 0xcaa070, 2.6));
-const pdl = new THREE.DirectionalLight(0xfff0d0, 2.2); pdl.position.set(2, 3, 3); prevScene.add(pdl);
-const prevCam = new THREE.PerspectiveCamera(32, 220 / 280, 0.1, 50);
-prevCam.position.set(0, 1.25, 5.2); prevCam.lookAt(0, 0.95, 0);
+prevScene.add(new THREE.HemisphereLight(0xdbeafe, 0x927248, 2.5));
+const pdl = new THREE.DirectionalLight(0xfff4dc, 2.4); pdl.position.set(2.5, 3.5, 3.5); prevScene.add(pdl);
+const rimL = new THREE.DirectionalLight(0x28abff, 1.1); rimL.position.set(-3, 2, -2.5); prevScene.add(rimL);
+const prevCam = new THREE.PerspectiveCamera(31, 310 / 390, 0.1, 50);
+prevCam.position.set(0, 1.2, 5.1); prevCam.lookAt(0, 1.0, 0);
 let prevModel = null;
+let prevDrag = false, prevLastX = 0, prevYaw = 0.45, prevVel = 0;
+
+prevCanvas.addEventListener("pointerdown", (e) => {
+  prevDrag = true;
+  prevLastX = e.clientX;
+  prevVel = 0;
+  prevCanvas.setPointerCapture(e.pointerId);
+});
+prevCanvas.addEventListener("pointermove", (e) => {
+  if (!prevDrag) return;
+  const dx = e.clientX - prevLastX;
+  prevLastX = e.clientX;
+  prevYaw += dx * 0.014;
+  prevVel = dx * 0.014;
+});
+prevCanvas.addEventListener("pointerup", () => { prevDrag = false; });
+prevCanvas.addEventListener("pointercancel", () => { prevDrag = false; });
+
 function rebuildPreview() {
   if (prevModel) { prevScene.remove(prevModel.root); prevModel.dispose(); }
   const tm = isTeamMode(selMode);
   prevModel = createPlayerModel(THREE, selSkin, "", false, tm ? selTeam : "");
   prevModel.tag.visible = false;
   prevModel.setWeapon(tm && selTeam === "CT" ? "m4a1" : "ak47");
+  prevModel.root.rotation.y = prevYaw;
   prevScene.add(prevModel.root);
 }
 buildSkins();
 updateModeUI();
 
 function renderTeamRows(el, list) {
-  if (!list || !list.length) { el.innerHTML = '<div class="tp-empty">No players yet</div>'; return; }
+  if (!list || !list.length) { el.innerHTML = '<div class="tp-empty">Open slot</div>'; return; }
   el.innerHTML = list.map((p) => `<div class="tp-row"><span>${esc(p.n)}</span><span class="tp-kd">${p.k}/${p.d}</span></div>`).join("");
 }
 
 function renderLeaderboard(top) {
   const body = $("lbBody");
-  if (!top.length) { body.innerHTML = '<tr><td colspan="7" class="empty">No ranked players yet - be the first!</td></tr>'; return; }
+  if (!top.length) { body.innerHTML = '<tr><td colspan="7" class="empty">No ranked matches yet — deploy first!</td></tr>'; return; }
   body.innerHTML = top.map((r, i) =>
-    `<tr><td>${i + 1}</td><td>${rankBadge(r.rank, 22)}</td><td class="nm">${esc(r.name)}</td><td>${r.kills}</td><td>${r.kd}</td><td>${r.hs} <small>(${r.hsPct}%)</small></td><td class="elo">${r.elo}</td></tr>`
+    `<tr><td>${i + 1}</td><td>${rankBadge(r.rank, 20)}</td><td class="nm">${esc(r.name)}</td><td>${r.kills}</td><td>${r.kd}</td><td>${r.hs} <small>(${r.hsPct}%)</small></td><td class="elo">${r.elo}</td></tr>`
   ).join("");
 }
 
@@ -418,24 +547,24 @@ async function pollLobby() {
     const r = await fetch("/api/lobby", { cache: "no-store" });
     const d = await r.json();
     S.lobbyInfo = d;
-    $("online").innerHTML = `<span class="dot"></span> Total Online: <b>${d.humans}</b> Friend${d.humans === 1 ? "" : "s"}`;
+    $("online").innerHTML = `<span class="dot"></span> <b>${d.humans}</b> Online`;
     if (d.modes) {
       if (d.modes.bomb) $("modeBombCnt").textContent = `${d.modes.bomb.humans} online • Site A & B`;
-      if (d.modes.tdm) $("modeTdmCnt").textContent = `${d.modes.tdm.humans} online • Team DM`;
-      if (d.modes.ffa) $("modeFfaCnt").textContent = `${d.modes.ffa.humans} online • PvP FFA`;
-      if (d.modes.bots) $("modeBotsCnt").textContent = `${d.modes.bots.humans}P + ${d.modes.bots.bots} Bots`;
+      if (d.modes.tdm) $("modeTdmCnt").textContent = `${d.modes.tdm.humans} online • CT vs T`;
+      if (d.modes.ffa) $("modeFfaCnt").textContent = `${d.modes.ffa.humans} online • Solo PvP`;
+      if (d.modes.bots) $("modeBotsCnt").textContent = `${d.modes.bots.humans}P + ${d.modes.bots.bots} AI Bots`;
       updateLobbyTeamPreview();
     }
     renderLeaderboard(d.top || []);
   } catch (e) {
-    $("online").textContent = "Server unreachable - retrying...";
+    $("online").textContent = "Reconnecting...";
   }
 }
 pollLobby();
 setInterval(() => { if (!S.playing) pollLobby(); }, 4000);
 
 // ----------------------------------------------------------------------------
-//  settings UI
+//  settings & CS2 Quick Loadout [B] UI
 // ----------------------------------------------------------------------------
 function applyCrosshairStyle() {
   const r = document.documentElement.style;
@@ -466,28 +595,80 @@ bindSetting("setChGap", "chGap", (v) => v + "px");
 bindSetting("setChThick", "chThick", (v) => v + "px", applyCrosshairStyle);
 applyCrosshairStyle();
 
-function openSettings(from) {
+function openSettings(from, triggerEl) {
   S.settingsFrom = from;
+  S.lastFocusEl = triggerEl || document.activeElement;
   $("settings").classList.remove("hidden");
+  $("btnSettingsClose").focus();
 }
-function closeSettings() { $("settings").classList.add("hidden"); }
-$("btnSettingsLobby").addEventListener("click", () => { audio.init(); audio.uiClick(); openSettings("lobby"); });
-$("btnPauseSettings").addEventListener("click", () => { audio.uiClick(); openSettings("pause"); });
+function closeSettings() {
+  $("settings").classList.add("hidden");
+  if (S.lastFocusEl && typeof S.lastFocusEl.focus === "function" && !S.playing) {
+    S.lastFocusEl.focus();
+  }
+}
+$("btnSettingsLobby").addEventListener("click", (e) => { audio.init(); audio.uiClick(); openSettings("lobby", e.currentTarget); });
+$("btnPauseSettings").addEventListener("click", (e) => { audio.uiClick(); openSettings("pause", e.currentTarget); });
 $("btnSettingsClose").addEventListener("click", () => { audio.uiClick(); closeSettings(); });
+
+// CS2 Quick Weapon Loadout [B]
+function renderBuyModal() {
+  const grid = $("buyGrid");
+  if (!grid) return;
+  const list = WEAPON_ORDER.filter((id) => id !== "c4");
+  grid.innerHTML = list.map((id) => {
+    const w = WEAPONS[id];
+    const dmgPct = Math.min(100, Math.round((w.dmg / 115) * 100));
+    const rpmPct = Math.min(100, Math.round((w.rpm / 670) * 100));
+    const penPct = Math.round((w.armorPen || 0.7) * 100);
+    const eq = P.wep === id;
+    return `<button type="button" class="buy-item ${eq ? "equipped" : ""}" data-wep="${id}">
+      <div class="bi-top"><span class="bi-name">${esc(w.name)}</span><kbd>${w.slot}</kbd></div>
+      <div class="bi-icon">${WEAPON_ICONS[id]}</div>
+      <div class="bi-stats">
+        <div class="bi-bar-row"><span>DMG</span><div class="bi-bar"><i style="width:${dmgPct}%"></i></div></div>
+        <div class="bi-bar-row"><span>ARMOR</span><div class="bi-bar"><i style="width:${penPct}%"></i></div></div>
+        <div class="bi-bar-row"><span>RATE</span><div class="bi-bar"><i style="width:${rpmPct}%"></i></div></div>
+      </div>
+    </button>`;
+  }).join("");
+  grid.querySelectorAll(".buy-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      audio.uiClick();
+      if (P.alive) setWeapon(btn.dataset.wep);
+      closeBuyModal(true);
+    });
+  });
+}
+
+function openBuyModal() {
+  if (!S.playing) return;
+  S.buyModalOpen = true;
+  if (document.pointerLockElement === canvas && document.exitPointerLock) document.exitPointerLock();
+  $("pause").classList.add("hidden");
+  renderBuyModal();
+  $("buyModal").classList.remove("hidden");
+}
+function closeBuyModal(resume) {
+  S.buyModalOpen = false;
+  $("buyModal").classList.add("hidden");
+  if (resume && S.playing) requestLock();
+}
+$("btnBuyClose").addEventListener("click", () => { audio.uiClick(); closeBuyModal(true); });
+$("btnPauseLoadout").addEventListener("click", () => { audio.uiClick(); openBuyModal(); });
+
 document.querySelectorAll("button").forEach((b) => b.addEventListener("mouseenter", () => audio.uiHover()));
 
 // ----------------------------------------------------------------------------
 //  Mandatory Nickname Validation & Networking
 // ----------------------------------------------------------------------------
-function sanitizeNickClient(v) {
-  return String(v || "").replace(/[^\p{L}\p{N} _\-.]/gu, "").replace(/\s+/g, " ").trim().slice(0, 16);
-}
 function showNickError(msg) {
   audio.init();
   audio.dryFire();
   const errEl = $("nickErr");
   errEl.textContent = msg;
   errEl.classList.remove("hidden");
+  nickInput.setAttribute("aria-invalid", "true");
   nickInput.classList.remove("invalid");
   void nickInput.offsetWidth;
   nickInput.classList.add("invalid");
@@ -497,25 +678,32 @@ function showNickError(msg) {
 async function startGame() {
   const name = sanitizeNickClient(nickInput.value);
   if (name.length < 2) {
-    showNickError("Nickname is mandatory! Please enter 2–16 characters to join.");
+    showNickError("Callsign is mandatory — enter 2 to 16 characters to deploy.");
     return;
   }
+  if (voice.testingMic) voice.testingMic = false;
   nickInput.value = name;
   settings.name = name; saveSettings();
   try { localStorage.setItem("dust16.nick", name); } catch (e) { /* ignore */ }
   audio.init(); audio.uiClick();
-  $("btnPlay").disabled = true; $("btnPlay").textContent = "CONNECTING...";
+  $("btnPlay").disabled = true;
+  $("btnPlay").querySelector(".play-main").textContent = "CONNECTING...";
   try { await fetch("/api/lobby", { cache: "no-store" }); } catch (e) { /* ignore */ }
   connect(name);
 }
 $("btnPlay").addEventListener("click", startGame);
 nickInput.addEventListener("keydown", (e) => { if (e.key === "Enter") startGame(); });
 
+function resetPlayBtn() {
+  $("btnPlay").disabled = false;
+  const pm = $("btnPlay").querySelector(".play-main");
+  if (pm) pm.textContent = "DEPLOY TO MATCH";
+}
+
 function sendJoinRequest(name) {
   socket.emit("join", { name, skin: selSkin, mode: selMode, team: selTeam }, (r) => {
     if (!r || r.err) {
-      $("btnPlay").disabled = false;
-      $("btnPlay").textContent = "ENTER MATCH";
+      resetPlayBtn();
       showNickError((r && r.err) || "Could not join match.");
       return;
     }
@@ -526,6 +714,8 @@ function sendJoinRequest(name) {
     S.team = r.team || "";
     S.clockOff = Date.now() - r.t;
     S.clockInit = false;
+    S.roundKills = [];
+    renderKillCards();
     if (r.tdm) onTdm(r.tdm);
     if (r.bomb) onBomb(r.bomb);
     setRoster(r.roster);
@@ -553,8 +743,8 @@ function connect(name) {
     $("netmsg").classList.add("hidden");
     if (!S.joined) sendJoinRequest(settings.name || name);
   });
-  socket.on("disconnect", () => { $("netmsg").classList.remove("hidden"); $("netmsg").textContent = "Connection lost - reconnecting..."; });
-  socket.on("connect_error", () => { $("btnPlay").disabled = false; $("btnPlay").textContent = "ENTER MATCH"; });
+  socket.on("disconnect", () => { $("netmsg").classList.remove("hidden"); $("netmsg").textContent = "Connection lost — reconnecting..."; });
+  socket.on("connect_error", () => resetPlayBtn());
   socket.on("snap", onSnap);
   socket.on("ros", setRoster);
   socket.on("spawn", onSpawnEvt);
@@ -600,6 +790,8 @@ function setRoster(list) {
       const vmSkin = isTeamMode(S.mode) ? (S.team === "CT" ? 1 : 0) : selSkin;
       if (viewSkin !== vmSkin) { makeViewModel(vmSkin); setWeapon(P.wep, true); viewModel.setVisible(P.alive); }
       voice.refreshTeams();
+      syncFactionCrest();
+      renderKillCards();
     }
   }
   if (S.sbShown) renderScoreboard();
@@ -607,8 +799,50 @@ function setRoster(list) {
   updateVoiceUI();
 }
 
+function syncFactionCrest() {
+  const crest = $("cs2Crest");
+  const tag = $("cs2CrestTag");
+  const vitals = $("hpBox");
+  if (!crest || !tag) return;
+  crest.classList.remove("ct", "t");
+  vitals.classList.remove("ct", "t");
+  if (isTeamMode(S.mode) && S.team === "CT") {
+    crest.classList.add("ct"); vitals.classList.add("ct");
+    tag.textContent = "CT • DEF";
+  } else if (isTeamMode(S.mode) && S.team === "T") {
+    crest.classList.add("t"); vitals.classList.add("t");
+    tag.textContent = "T • ATK";
+  } else {
+    tag.textContent = S.mode === "bots" ? "PRACTICE" : "FFA";
+  }
+}
+
+function renderKillCards() {
+  const tray = $("killCards");
+  if (!tray) return;
+  const cls = isTeamMode(S.mode) && S.team === "CT" ? "ct" : "";
+  tray.innerHTML = S.roundKills.slice(-6).map((k) =>
+    `<div class="kcard ${cls} ${k.hs ? "hs" : ""}" title="${k.hs ? "Headshot Kill" : "Elimination"}">${k.hs ? "★" : "✦"}</div>`
+  ).join("");
+}
+
+function renderAlivePips(containerId, teamClass, alive, total) {
+  const el = $(containerId);
+  if (!el) return;
+  const count = clamp(total || 0, 0, 10);
+  const key = `${teamClass}:${alive}/${count}`;
+  if (el.dataset.key === key) return;
+  el.dataset.key = key;
+  let html = "";
+  for (let i = 0; i < count; i++) {
+    const isAlive = teamClass === "ct" ? (i >= count - alive) : (i < alive);
+    html += `<i class="apip ${teamClass} ${isAlive ? "" : "dead"}"></i>`;
+  }
+  el.innerHTML = html;
+}
+
 // ----------------------------------------------------------------------------
-//  TDM & CS2 Bomb Defusal HUD + Events
+//  TDM & CS2 Bomb Defusal MatchBar + Events
 // ----------------------------------------------------------------------------
 function onTdm(d) {
   S.tdm = d;
@@ -630,14 +864,13 @@ function onBombEvent(ev) {
   if (!ev) return;
   if (ev.type === "round_freeze") {
     S.isPlanting = false; S.isDefusing = false;
+    S.roundKills = [];
+    renderKillCards();
     $("tdmEnd").classList.add("hidden");
-    if (ev.carrierId === S.myId) {
-      showPopup("YOU HAVE THE C4!", "gold");
-    } else {
-      showPopup(`ROUND ${ev.round}`, "");
-    }
+    if (ev.carrierId === S.myId) showPopup("YOU CARRY THE C4", "gold");
+    else showPopup(`ROUND ${ev.round}`, "");
   } else if (ev.type === "round_live") {
-    showPopup("GO! GO! GO!", "gold");
+    showPopup("WEAPONS FREE", "gold");
     audio.chime("spawn");
   } else if (ev.type === "plant_start") {
     if (ev.id !== S.myId) {
@@ -647,14 +880,14 @@ function onBombEvent(ev) {
   } else if (ev.type === "planted") {
     S.isPlanting = false;
     S.nextC4BeepAt = performance.now() + 350;
-    showPopup(`BOMB PLANTED (${ev.site})!`, "red");
+    showPopup(`BOMB PLANTED — SITE ${ev.site}`, "red");
     audio.bombPlanted();
   } else if (ev.type === "defuse_start") {
     const sp = spatialFor(ev.x, ev.y, ev.z, 22);
     audio.defuseSound(ev.id === S.myId ? 0.65 : 0.7 * sp.vol, ev.id === S.myId ? 0 : sp.pan);
   } else if (ev.type === "defused") {
     S.isDefusing = false;
-    showPopup("BOMB DEFUSED!", "");
+    showPopup("BOMB DEFUSED", "");
     audio.bombDefused();
   } else if (ev.type === "exploded") {
     S.isDefusing = false;
@@ -662,10 +895,10 @@ function onBombEvent(ev) {
     const sp = spatialFor(ev.x, ev.y, ev.z, 55);
     audio.bombExplode(Math.max(0.45, sp.vol), sp.pan);
     S.shake = 0.85;
-    showPopup("TARGET BOMBED!", "red");
+    showPopup("TARGET DESTROYED", "red");
   } else if (ev.type === "pickup") {
     if (ev.id === S.myId) {
-      showPopup("PICKED UP C4!", "gold");
+      showPopup("C4 RECOVERED", "gold");
       audio.click(0.6, 0, 1400);
     }
   } else if (ev.type === "dropped") {
@@ -674,6 +907,8 @@ function onBombEvent(ev) {
 }
 
 function updateMatchHud() {
+  const fuseBar = $("c4FuseBar");
+
   if (S.mode === "tdm" && S.tdm) {
     const elapsed = performance.now() - S.tdmRecvAt;
     const rem = Math.max(0, (S.tdm.remMs || 0) - elapsed);
@@ -682,21 +917,24 @@ function updateMatchHud() {
     setText("tdmTScore", String(sc.T));
     $("tdmCTAlive").classList.add("hidden");
     $("tdmTAlive").classList.add("hidden");
+    renderAlivePips("ctPips", "ct", 0, 0);
+    renderAlivePips("tPips", "t", 0, 0);
     $("tdmMidBox").classList.remove("planted");
     setText("tdmTimer", fmtTime(rem));
     $("tdmTimer").classList.toggle("low", S.tdm.phase === "live" && rem < 30000);
-    setText("tdmMeta", S.tdm.phase === "ended" ? "MATCH OVER" : `FIRST TO ${S.tdm.limit || 50}`);
+    setText("tdmMeta", S.tdm.phase === "ended" ? "MATCH COMPLETE" : `FIRST TO ${S.tdm.limit || 50}`);
+    if (fuseBar) fuseBar.style.transform = `scaleX(${clamp(rem / 600000, 0, 1).toFixed(3)})`;
 
     const endEl = $("tdmEnd");
     if (S.tdm.phase === "ended") {
       endEl.classList.remove("hidden", "ct", "t");
       if (S.tdm.winner === "CT") endEl.classList.add("ct");
       else if (S.tdm.winner === "T") endEl.classList.add("t");
-      $("tdmEndTitle").textContent = S.tdm.winner === "CT" ? "COUNTER-TERRORISTS WIN!"
-        : S.tdm.winner === "T" ? "TERRORISTS WIN!" : "MATCH DRAW!";
-      $("tdmEndScore").textContent = `CT ${sc.CT}  -  ${sc.T} T`;
+      $("tdmEndTitle").textContent = S.tdm.winner === "CT" ? "COUNTER-TERRORISTS WIN"
+        : S.tdm.winner === "T" ? "TERRORISTS WIN" : "MATCH DRAW";
+      $("tdmEndScore").textContent = `CT ${sc.CT}  :  ${sc.T} T`;
       $("tdmEndMvp").textContent = S.tdm.mvp ? `MVP: ${S.tdm.mvp}` : "";
-      $("tdmEndNext").textContent = `Next match starting in ${Math.max(1, Math.ceil(rem / 1000))}s...`;
+      $("tdmEndNext").textContent = `Next match in ${Math.max(1, Math.ceil(rem / 1000))}s`;
     } else {
       endEl.classList.add("hidden");
     }
@@ -711,28 +949,29 @@ function updateMatchHud() {
     setText("tdmCTScore", String(sc.CT));
     setText("tdmTScore", String(sc.T));
 
-    $("tdmCTAlive").classList.remove("hidden");
-    $("tdmTAlive").classList.remove("hidden");
-    setText("tdmCTAlive", `${b.ctAlive ?? 0} ALIVE`);
-    setText("tdmTAlive", `${b.tAlive ?? 0} ALIVE`);
+    renderAlivePips("ctPips", "ct", b.ctAlive ?? 0, b.ctTotal ?? 0);
+    renderAlivePips("tPips", "t", b.tAlive ?? 0, b.tTotal ?? 0);
 
     const isPlanted = b.phase === "planted";
     $("tdmMidBox").classList.toggle("planted", isPlanted);
     if (isPlanted) {
       const sVal = (rem / 1000).toFixed(rem < 10000 ? 1 : 0);
-      setText("tdmTimer", `💣 ${sVal}s`);
+      setText("tdmTimer", `C4 ${sVal}s`);
       $("tdmTimer").classList.remove("low");
-      setText("tdmMeta", `PLANTED — SITE ${b.planted ? b.planted.site : "A"}!`);
+      setText("tdmMeta", `SITE ${b.planted ? b.planted.site : "A"} ARMED`);
+      if (fuseBar) fuseBar.style.transform = `scaleX(${clamp(rem / 40000, 0, 1).toFixed(3)})`;
     } else if (b.phase === "freeze") {
       setText("tdmTimer", `00:0${Math.max(1, Math.ceil(rem / 1000))}`);
       $("tdmTimer").classList.remove("low");
-      setText("tdmMeta", `ROUND ${b.round} • FREEZE`);
+      setText("tdmMeta", `R${b.round} • FREEZE`);
+      if (fuseBar) fuseBar.style.transform = `scaleX(${clamp(rem / 4500, 0, 1).toFixed(3)})`;
     } else {
       setText("tdmTimer", fmtTime(rem));
       $("tdmTimer").classList.toggle("low", b.phase === "live" && rem < 20000);
       setText("tdmMeta", !b.bothTeamsActive
         ? `WARMUP • R${b.round}`
         : `ROUND ${b.round} • TO ${b.limit || 13}`);
+      if (fuseBar) fuseBar.style.transform = `scaleX(${clamp(rem / 115000, 0, 1).toFixed(3)})`;
     }
 
     const endEl = $("tdmEnd");
@@ -742,15 +981,15 @@ function updateMatchHud() {
       if (w === "CT") endEl.classList.add("ct");
       else if (w === "T") endEl.classList.add("t");
       $("tdmEndTitle").textContent = b.phase === "match_end"
-        ? (w === "CT" ? "COUNTER-TERRORISTS WIN MATCH!" : "TERRORISTS WIN MATCH!")
-        : (w === "CT" ? "COUNTER-TERRORISTS WIN ROUND!" : "TERRORISTS WIN ROUND!");
-      $("tdmEndScore").textContent = `CT ${sc.CT}  -  ${sc.T} T`;
+        ? (w === "CT" ? "COUNTER-TERRORISTS WIN MATCH" : "TERRORISTS WIN MATCH")
+        : (w === "CT" ? "COUNTER-TERRORISTS WIN ROUND" : "TERRORISTS WIN ROUND");
+      $("tdmEndScore").textContent = `CT ${sc.CT}  :  ${sc.T} T`;
       $("tdmEndMvp").textContent = b.phase === "match_end" && b.mvp
         ? `${b.roundReason || ""} • MVP: ${b.mvp}`
         : (b.roundReason || "");
       $("tdmEndNext").textContent = b.phase === "match_end"
-        ? `New match starting in ${Math.max(1, Math.ceil(rem / 1000))}s...`
-        : `Round ${b.round + 1} starting in ${Math.max(1, Math.ceil(rem / 1000))}s...`;
+        ? `New match in ${Math.max(1, Math.ceil(rem / 1000))}s`
+        : `Round ${b.round + 1} in ${Math.max(1, Math.ceil(rem / 1000))}s`;
     } else {
       endEl.classList.add("hidden");
     }
@@ -774,7 +1013,6 @@ function updateBombWorldAndPrompts(dt, nowMs) {
   const elapsed = nowMs - S.bombRecvAt;
   const remMs = Math.max(0, (b.remMs || 0) - elapsed);
 
-  // Carrier badge
   badge.classList.toggle("hidden", !(P.alive && S.hasBomb && (b.phase === "freeze" || b.phase === "live")));
 
   // 3D world C4 (planted or dropped)
@@ -808,13 +1046,12 @@ function updateBombWorldAndPrompts(dt, nowMs) {
     worldBomb.wrap.visible = false;
   }
 
-  // Action prompt & Hold-E / Hold-Fire Plant & Defuse handling
   let promptTxt = "", promptCt = false;
-  const holdE = keys.has("KeyE") && !S.paused && !S.chatOpen;
-  const holdC4Trigger = P.wep === "c4" && mouseDown && !S.paused && !S.chatOpen;
+  const holdE = keys.has("KeyE") && !S.paused && !S.chatOpen && !S.buyModalOpen;
+  const holdC4Trigger = P.wep === "c4" && mouseDown && !S.paused && !S.chatOpen && !S.buyModalOpen;
 
   if (P.alive && b.phase === "freeze") {
-    promptTxt = `FREEZE TIME — ROUND ${b.round} STARTS IN ${Math.max(1, Math.ceil(remMs / 1000))}s`;
+    promptTxt = `FREEZE TIME — ROUND ${b.round} IN ${Math.max(1, Math.ceil(remMs / 1000))}s • PRESS [B] FOR LOADOUT`;
   } else if (P.alive && b.phase === "live" && S.hasBomb && S.team === "T") {
     const site = MAP.bombsiteAt(P.x, P.z);
     if (site) {
@@ -885,22 +1122,24 @@ function updateBombWorldAndPrompts(dt, nowMs) {
     prompt.classList.add("hidden");
   }
 
-  // Progress bar for planting or defusing
+  // GPU scaleX Progress Bar for planting or defusing
   if (b.planting && b.phase === "live") {
     const pct = clamp(b.planting.p + elapsed / 3200, 0, 1);
     progWrap.classList.remove("hidden", "defuse");
     $("bombProgLabel").textContent = b.planting.id === S.myId
-      ? `PLANTING C4 AT SITE ${b.planting.site}...`
-      : `${b.planting.n} PLANTING C4 (${b.planting.site})...`;
-    $("bombProgFill").style.width = Math.round(pct * 100) + "%";
+      ? `PLANTING C4 • SITE ${b.planting.site}`
+      : `${b.planting.n} PLANTING (${b.planting.site})`;
+    $("bombProgPct").textContent = Math.round(pct * 100) + "%";
+    $("bombProgFill").style.transform = `scaleX(${pct.toFixed(3)})`;
   } else if (b.defusing && b.phase === "planted") {
     const pct = clamp(b.defusing.p + elapsed / 5000, 0, 1);
     progWrap.classList.remove("hidden");
     progWrap.classList.add("defuse");
     $("bombProgLabel").textContent = b.defusing.id === S.myId
       ? "DEFUSING C4..."
-      : `${b.defusing.n} DEFUSING C4...`;
-    $("bombProgFill").style.width = Math.round(pct * 100) + "%";
+      : `${b.defusing.n} DEFUSING...`;
+    $("bombProgPct").textContent = Math.round(pct * 100) + "%";
+    $("bombProgFill").style.transform = `scaleX(${pct.toFixed(3)})`;
   } else {
     progWrap.classList.add("hidden");
   }
@@ -933,7 +1172,7 @@ function openTeamModal() {
 function closeTeamModal(resume) {
   S.teamModalOpen = false;
   $("teamModal").classList.add("hidden");
-  if (resume) requestLock();
+  if (resume && S.playing) requestLock();
 }
 function switchTeamTo(team) {
   audio.uiClick();
@@ -944,6 +1183,8 @@ function switchTeamTo(team) {
       const vmSkin = S.team === "CT" ? 1 : 0;
       if (viewSkin !== vmSkin) { makeViewModel(vmSkin); setWeapon(P.wep, true); viewModel.setVisible(P.alive); }
       voice.refreshTeams();
+      syncFactionCrest();
+      renderKillCards();
     }
     closeTeamModal(true);
   });
@@ -961,8 +1202,10 @@ function applySpawn(d) {
   P.reloading = false; P.zoom = 0; P.shotIdx = 0; P.rec.p = P.rec.y = 0; P.deadT = 0; P.killer = null;
   P.prot = S.mode !== "bomb"; P.camY = 0;
   S.isPlanting = false; S.isDefusing = false;
+  if (S.mode !== "bomb") { S.roundKills = []; renderKillCards(); }
   $("killcam").classList.add("hidden");
   $("specHud").classList.add("hidden");
+  syncFactionCrest();
   setWeapon(d.wep || P.wep, true);
   viewModel.setVisible(true);
   lastStateSend = 0;
@@ -983,13 +1226,14 @@ function enterGame() {
   $("tdmHud").classList.toggle("hidden", !isTeamMode(S.mode));
   $("btnSwitchTeam").classList.toggle("hidden", !isTeamMode(S.mode));
   $("pauseDesc").textContent = S.mode === "bomb"
-    ? "CS2 Bomb Defusal is live! Hold V for All/Enemy Voice, Hold T for Team Voice."
+    ? "CS2 Bomb Defusal is live. Hold [V] for All/Enemy Voice, Hold [T] for Team Voice."
     : S.mode === "tdm"
-      ? "Terror vs CT keeps running! Hold V for All/Enemy Voice, M to switch team."
+      ? "Team Deathmatch is live. Hold [V] for All/Enemy Voice, [M] to switch faction."
       : S.mode === "bots"
-        ? "Practice with AI bots — bots keep roaming while paused!"
-        : "Free-For-All PvP keeps running! Hold V to talk on voice chat.";
-  $("btnPlay").disabled = false; $("btnPlay").textContent = "ENTER MATCH";
+        ? "Bot Practice — AI bots keep roaming while paused."
+        : "Free-For-All PvP — Hold [V] to talk on voice chat.";
+  resetPlayBtn();
+  syncFactionCrest();
   if (isTeamMode(S.mode)) updateMatchHud();
   updateVoiceUI();
   requestLock();
@@ -1003,12 +1247,17 @@ function requestLock() {
 document.addEventListener("pointerlockchange", () => {
   const locked = document.pointerLockElement === canvas;
   if (!S.playing) return;
-  if (locked) { S.paused = false; $("pause").classList.add("hidden"); closeSettings(); closeTeamModal(false); }
-  else {
+  if (locked) {
+    S.paused = false;
+    $("pause").classList.add("hidden");
+    closeSettings();
+    closeTeamModal(false);
+    closeBuyModal(false);
+  } else {
     S.paused = true; keys.clear(); mouseDown = false; latch = false;
     voice.stopPTT();
     if (S.chatOpen) closeChat(false);
-    if (!S.teamModalOpen) $("pause").classList.remove("hidden");
+    if (!S.teamModalOpen && !S.buyModalOpen) $("pause").classList.remove("hidden");
   }
 });
 $("btnResume").addEventListener("click", () => { audio.init(); audio.uiClick(); requestLock(); });
@@ -1062,7 +1311,7 @@ function removeRemote(id) {
 
 const tmpV = new THREE.Vector3(), tmpV2 = new THREE.Vector3(), tmpV3 = new THREE.Vector3();
 function updateRemotes(dt) {
-  const rt = Date.now() - S.clockOff - 100; // 100ms interpolation buffer
+  const rt = Date.now() - S.clockOff - 100;
   for (const r of remotes.values()) {
     const b = r.buf;
     if (!b.length) continue;
@@ -1104,7 +1353,7 @@ function spatialFor(x, y, z, ref) {
 }
 
 // ----------------------------------------------------------------------------
-//  combat events
+//  combat events + CS2 Round Kill Cards
 // ----------------------------------------------------------------------------
 function onShot(m) {
   const mine = m.a === S.myId;
@@ -1147,18 +1396,20 @@ function onMelee(m) {
 function onKill(m) {
   addKillfeed(m);
   if (m.k === S.myId && m.v !== S.myId) {
+    S.roundKills.push({ hs: !!m.hs });
+    renderKillCards();
     const t = performance.now();
     S.multi = t - S.lastKillT < 4000 ? S.multi + 1 : 1; S.lastKillT = t;
     S.hsStreak = m.hs ? S.hsStreak + 1 : 0;
     let text = null, chime = "kill", cls = "";
-    if (m.ks >= 8) { text = "UNSTOPPABLE!"; chime = "unstoppable"; cls = "gold"; }
-    else if (m.ks === 5) { text = "RAMPAGE!"; chime = "rampage"; cls = "red"; }
-    else if (S.multi === 2) { text = "DOUBLE KILL!"; chime = "double"; }
-    else if (S.multi === 3) { text = "TRIPLE KILL!"; chime = "triple"; cls = "red"; }
-    else if (S.multi >= 4) { text = "MULTI KILL!"; chime = "rampage"; cls = "red"; }
-    else if (S.hsStreak >= 3) { text = "HEADSHOT STREAK!"; chime = "headshot"; cls = "gold"; }
-    else if (m.hs) { text = "HEADSHOT!"; chime = "headshot"; cls = "gold"; }
-    else { text = "You killed " + m.vn; }
+    if (m.ks >= 8) { text = "UNSTOPPABLE"; chime = "unstoppable"; cls = "gold"; }
+    else if (m.ks === 5) { text = "ACE / RAMPAGE"; chime = "rampage"; cls = "red"; }
+    else if (S.multi === 2) { text = "DOUBLE KILL"; chime = "double"; }
+    else if (S.multi === 3) { text = "TRIPLE KILL"; chime = "triple"; cls = "red"; }
+    else if (S.multi >= 4) { text = "MULTI KILL"; chime = "rampage"; cls = "red"; }
+    else if (S.hsStreak >= 3) { text = "HEADSHOT STREAK"; chime = "headshot"; cls = "gold"; }
+    else if (m.hs) { text = "HEADSHOT"; chime = "headshot"; cls = "gold"; }
+    else { text = "ELIMINATED " + m.vn.toUpperCase(); }
     showPopup(text, cls);
     audio.chime(chime);
   }
@@ -1171,6 +1422,7 @@ function onDead(m) {
   S.isPlanting = false; S.isDefusing = false;
   viewModel.setVisible(false);
   audio.death();
+  updateHUD();
   const kc = $("killcam");
   const wn = m.w === "fall" ? "Fall damage" : m.w === "c4" ? "C4 Explosion" : (WEAPONS[m.w] ? WEAPONS[m.w].name : m.w);
   $("kcWho").innerHTML = m.k ? `Eliminated by <b>${esc(m.kn)}</b>` : m.w === "c4" ? "Killed by <b>C4 Blast</b>" : "You <b>were eliminated</b>";
@@ -1179,7 +1431,7 @@ function onDead(m) {
   const barWrap = $("kcBarWrap");
   if (m.spectate || S.mode === "bomb") {
     barWrap.classList.add("hidden");
-    $("kcSub").textContent = "Entering Spectator Camera...";
+    $("kcSub").textContent = "Switching to Observer Camera...";
   } else {
     barWrap.classList.remove("hidden");
     $("kcSub").textContent = "Respawning...";
@@ -1192,13 +1444,13 @@ function onDead(m) {
 
 function onHurt(m) {
   P.hp = m.hp; P.armor = m.armor;
-  const h = $("hurt"); h.style.transition = "none"; h.style.opacity = String(clamp(0.25 + m.dmg / 80, 0.3, 0.9));
-  void h.offsetWidth; h.style.transition = "opacity .7s ease-out"; h.style.opacity = "0";
+  const h = $("hurt"); h.style.transition = "none"; h.style.opacity = String(clamp(0.25 + m.dmg / 80, 0.3, 0.85));
+  void h.offsetWidth; h.style.transition = "opacity .6s ease-out"; h.style.opacity = "0";
   const dx = m.fx - P.x, dz = m.fz - P.z;
   const ang = Math.atan2(dx, -dz) + P.yaw;
   const ar = $("hurtDir");
   ar.style.transform = `rotate(${ang}rad)`; ar.style.transition = "none"; ar.style.opacity = "1";
-  void ar.offsetWidth; ar.style.transition = "opacity 1.2s ease-out"; ar.style.opacity = "0";
+  void ar.offsetWidth; ar.style.transition = "opacity 1.1s ease-out"; ar.style.opacity = "0";
   audio.hurt();
   P.rec.p += 0.02; P.rec.y += (Math.random() - 0.5) * 0.03;
   updateHUD();
@@ -1216,7 +1468,7 @@ function onChat(m) {
   const log = $("chatLog");
   const d = document.createElement("div");
   d.className = "msg" + (m.sys ? " sys" : "");
-  const col = m.sys ? "#9be1ff" : m.t === "CT" ? "#6fc0ff" : m.t === "T" ? "#ffc14d" : hex(SKINS[(m.s | 0) % 6].color);
+  const col = m.sys ? "#7dd3fc" : m.t === "CT" ? "#28abff" : m.t === "T" ? "#ffc600" : hex(SKINS[(m.s | 0) % 6].color);
   const tTag = m.tc ? `[TEAM ${m.t}] ` : m.t ? `[${m.t}] ` : "";
   d.innerHTML = m.sys ? `<i>${esc(m.m)}</i>` : `<b style="color:${col}">${tTag}${esc(m.n)}</b>: ${esc(m.m)}`;
   log.appendChild(d);
@@ -1236,7 +1488,7 @@ function openChat(teamOnly = false) {
   voice.stopPTT();
   $("chatBox").classList.add("active", "typing");
   const inp = $("chatInput");
-  inp.placeholder = S.chatTeamOnly ? "[TEAM] Say to teammates... (Enter)" : "[ALL] Say to everyone... (Enter)";
+  inp.placeholder = S.chatTeamOnly ? "[TEAM] Message teammates... (Enter)" : "[ALL] Message everyone... (Enter)";
   inp.classList.remove("hidden"); inp.value = ""; inp.focus();
 }
 function closeChat(send) {
@@ -1266,7 +1518,7 @@ function addKillfeed(m) {
   kf.appendChild(d);
   while (kf.children.length > 5) kf.removeChild(kf.firstChild);
   setTimeout(() => d.classList.add("fade"), 5200);
-  setTimeout(() => d.remove(), 6200);
+  setTimeout(() => d.remove(), 6000);
 }
 function showPopup(text, cls) {
   const p = $("popup");
@@ -1287,14 +1539,14 @@ function sbRowHtml(r) {
   const kd = r.d ? (r.k / r.d).toFixed(2) : r.k.toFixed(2);
   const me = r.id === S.myId;
   const ping = r.b ? "BOT" : (me ? S.ping : r.ping) + " ms";
-  const dot = r.t === "CT" ? "#5bb2ff" : r.t === "T" ? "#ffb833" : hex(SKINS[r.s % 6].color);
+  const dot = r.t === "CT" ? "#28abff" : r.t === "T" ? "#ffc600" : hex(SKINS[r.s % 6].color);
   const isDead = S.mode === "bomb" && r.a === 0;
-  const c4Tag = r.c4 ? '<span class="sb-tag c4">💣 C4</span>' : "";
+  const c4Tag = r.c4 ? '<span class="sb-tag c4">C4</span>' : "";
   const vcCh = voice.speakers.get(r.id) || "";
   const canSeeVc = vcCh === "all" || (vcCh === "team" && (!isTeamMode(S.mode) || r.t === S.team));
-  const vcTag = canSeeVc ? `<span class="sb-tag vc">🔊 ${vcCh.toUpperCase()}</span>` : "";
+  const vcTag = canSeeVc ? `<span class="sb-tag vc">${vcCh.toUpperCase()} MIC</span>` : "";
   const deadTag = isDead ? '<span class="sb-tag">DEAD</span>' : "";
-  return `<tr class="${me ? "me " : ""}${isDead ? "dead" : ""}"><td>${rankBadge(rankIndex(r.elo), 20)}</td><td class="nm"><i style="background:${dot}"></i>${r.b ? '<span class="bot">[BOT]</span> ' : ""}${esc(r.n)}${c4Tag}${vcTag}${deadTag}</td><td>${r.k}</td><td>${r.d}</td><td>${kd}</td><td>${r.elo}</td><td>${ping}</td></tr>`;
+  return `<tr class="${me ? "me " : ""}${isDead ? "dead" : ""}"><td>${rankBadge(rankIndex(r.elo), 19)}</td><td class="nm"><i style="background:${dot}"></i>${r.b ? '<span class="bot">[BOT]</span> ' : ""}${esc(r.n)}${c4Tag}${vcTag}${deadTag}</td><td>${r.k}</td><td>${r.d}</td><td>${kd}</td><td>${r.elo}</td><td>${ping}</td></tr>`;
 }
 function renderScoreboard() {
   const list = [...S.roster.values()].sort((a, b) => b.k - a.k || a.d - b.d || b.elo - a.elo);
@@ -1305,21 +1557,21 @@ function renderScoreboard() {
     const sc = S.mode === "bomb"
       ? ((S.bomb && S.bomb.score) || { CT: 0, T: 0 })
       : ((S.tdm && S.tdm.score) || { CT: 0, T: 0 });
-    const hdr = `<thead><tr><th>Rank</th><th>Player</th><th>K</th><th>D</th><th>K/D</th><th>ELO</th><th>Ping</th></tr></thead>`;
+    const hdr = `<thead><tr><th>Tier</th><th>Callsign</th><th>K</th><th>D</th><th>K/D</th><th>ELO</th><th>Ping</th></tr></thead>`;
     wrap.innerHTML = `<div class="sb-split">
       <div class="sb-team ct"><h4><span>COUNTER-TERRORISTS (${ct.length})</span><span>${sc.CT}</span></h4><table>${hdr}<tbody>${ct.map(sbRowHtml).join("") || '<tr><td colspan="7" class="empty">Empty</td></tr>'}</tbody></table></div>
       <div class="sb-team t"><h4><span>TERRORISTS (${tt.length})</span><span>${sc.T}</span></h4><table>${hdr}<tbody>${tt.map(sbRowHtml).join("") || '<tr><td colspan="7" class="empty">Empty</td></tr>'}</tbody></table></div>
     </div>`;
     $("sbInfo").textContent = S.mode === "bomb"
-      ? `${list.length} friend${list.length === 1 ? "" : "s"}  •  CS2 Bomb Defusal (Round ${(S.bomb && S.bomb.round) || 1}, First to 13)  •  Hold V: All/Enemy Voice | Hold T: Team Voice`
-      : `${list.length} friend${list.length === 1 ? "" : "s"}  •  Terror vs Counter-Terror (First to ${(S.tdm && S.tdm.limit) || 50})`;
+      ? `${list.length} Operator${list.length === 1 ? "" : "s"} • CS2 Bomb Defusal (Round ${(S.bomb && S.bomb.round) || 1}, First to 13)`
+      : `${list.length} Operator${list.length === 1 ? "" : "s"} • Team Deathmatch (First to ${(S.tdm && S.tdm.limit) || 50})`;
   } else {
-    wrap.innerHTML = `<table><thead><tr><th>Rank</th><th>Player</th><th>Kills</th><th>Deaths</th><th>K/D</th><th>ELO</th><th>Ping</th></tr></thead><tbody id="sbBody">${list.map(sbRowHtml).join("")}</tbody></table>`;
+    wrap.innerHTML = `<table><thead><tr><th>Tier</th><th>Callsign</th><th>Kills</th><th>Deaths</th><th>K/D</th><th>ELO</th><th>Ping</th></tr></thead><tbody id="sbBody">${list.map(sbRowHtml).join("")}</tbody></table>`;
     const humans = list.filter((r) => !r.b).length;
     const bots = list.length - humans;
     $("sbInfo").textContent = S.mode === "bots"
-      ? `${humans} player${humans === 1 ? "" : "s"} + ${bots} bot${bots === 1 ? "" : "s"}  •  Practice With Bots`
-      : `${humans} friend${humans === 1 ? "" : "s"}  •  All For Themselves (PvP)  •  Hold V: Voice Chat`;
+      ? `${humans} Operator${humans === 1 ? "" : "s"} + ${bots} AI Bot${bots === 1 ? "" : "s"} • Bot Practice`
+      : `${humans} Operator${humans === 1 ? "" : "s"} • Free-For-All PvP`;
   }
 }
 
@@ -1383,7 +1635,7 @@ function canCombatNow() {
 const camRight = new THREE.Vector3(), camUp = new THREE.Vector3(), camFwd = new THREE.Vector3();
 function tryFire(now) {
   if (!P.alive || S.paused || P.reloading || !canCombatNow()) return false;
-  if (S.isPlanting || S.isDefusing) return false;
+  if (S.isPlanting || S.isDefusing || S.buyModalOpen) return false;
   const w = WEAPONS[P.wep];
   if (!w || w.utility) return false;
   if (now < P.nextFire) return false;
@@ -1443,11 +1695,40 @@ function cycleSpectator(dir = 1) {
 }
 
 // ----------------------------------------------------------------------------
-//  input
+//  input + WAI-ARIA Escape modal handling
 // ----------------------------------------------------------------------------
 window.addEventListener("keydown", (e) => {
+  // Global Escape handler for open modals
+  if (e.code === "Escape") {
+    if (!$("settings").classList.contains("hidden")) {
+      e.preventDefault(); audio.uiClick(); closeSettings(); return;
+    }
+    if (S.buyModalOpen) {
+      e.preventDefault(); audio.uiClick(); closeBuyModal(true); return;
+    }
+    if (S.teamModalOpen) {
+      e.preventDefault(); audio.uiClick(); closeTeamModal(true); return;
+    }
+  }
+
   if (!S.playing) return;
   if (S.chatOpen) return;
+
+  // Quick number selection while Loadout Modal [B] is open
+  if (S.buyModalOpen) {
+    if (e.code === "KeyB") { e.preventDefault(); audio.uiClick(); closeBuyModal(true); return; }
+    if (e.code.startsWith("Digit")) {
+      const n = parseInt(e.code.slice(5), 10);
+      if (n >= 1 && n <= 5) {
+        e.preventDefault();
+        audio.uiClick();
+        if (P.alive) setWeapon(WEAPON_ORDER[n - 1]);
+        closeBuyModal(true);
+      }
+    }
+    return;
+  }
+
   if (e.code === "Tab") { e.preventDefault(); if (!S.sbShown) { S.sbShown = true; renderScoreboard(); $("scoreboard").classList.remove("hidden"); } return; }
   if (e.repeat) { if (e.code.startsWith("Key") || e.code === "Space" || e.code === "Tab") e.preventDefault(); return; }
 
@@ -1456,6 +1737,9 @@ window.addEventListener("keydown", (e) => {
   if (e.code === "KeyT") { e.preventDefault(); voice.startPTT("team"); return; }
   if (e.code === "KeyK") { e.preventDefault(); voice.cycleOpenMic(); return; }
   if (e.code === "KeyN") { e.preventDefault(); voice.toggleDeafen(); return; }
+
+  if (e.code === "KeyB") { e.preventDefault(); audio.uiClick(); openBuyModal(); return; }
+  if (e.code === "KeyM" && isTeamMode(S.mode)) { e.preventDefault(); openTeamModal(); return; }
 
   if (S.paused) return;
   if (e.code === "KeyY" || e.code === "Enter") { e.preventDefault(); openChat(false); return; }
@@ -1478,7 +1762,6 @@ window.addEventListener("keydown", (e) => {
   if (e.code === "KeyG" && P.alive && S.mode === "bomb" && S.hasBomb) {
     if (socket) socket.emit("bomb:drop");
   }
-  if (e.code === "KeyM" && isTeamMode(S.mode)) { e.preventDefault(); openTeamModal(); }
   if (e.code === "ControlLeft" || e.code === "ControlRight") e.preventDefault();
 });
 window.addEventListener("keyup", (e) => {
@@ -1599,14 +1882,12 @@ function updateLocal(dt) {
     }
   }
 
-  // recoil recovery
   const recent = performance.now() / 1000 - P.lastShot < w.interval * 1.5;
   const rate = recent ? 0.9 : w.recoilRecover;
   P.rec.p -= P.rec.p * Math.min(1, rate * dt);
   P.rec.y -= P.rec.y * Math.min(1, rate * dt);
   P.spreadViz = Math.max(0, P.spreadViz - dt * 0.12);
 
-  // reload completion
   const now = performance.now() / 1000;
   if (P.reloading && now >= P.reloadEnd) {
     const am = P.ammo[P.wep];
@@ -1615,14 +1896,12 @@ function updateLocal(dt) {
     updateHUD();
   }
 
-  // trigger
   if (mouseDown && P.wep !== "c4") {
     if (w.auto || !latch) { if (tryFire(now)) latch = true; }
   }
 }
 
 function updateCamera(dt) {
-  // Camera shake decay (from C4 explosion)
   let shX = 0, shY = 0;
   if (S.shake > 0.005) {
     shX = (Math.random() - 0.5) * S.shake * 0.55;
@@ -1630,7 +1909,6 @@ function updateCamera(dt) {
     S.shake = Math.max(0, S.shake - dt * 1.2);
   }
 
-  // CS2 Spectator Camera when dead in Bomb Defusal mode
   if (!P.alive && S.mode === "bomb" && P.deadT >= 2.1) {
     $("killcam").classList.add("hidden");
     const aliveMates = [];
@@ -1648,9 +1926,8 @@ function updateCamera(dt) {
       const info = S.roster.get(target.id);
       const tPrefix = target.team ? `[${target.team}] ` : "";
       const wName = WEAPONS[target.wep] ? WEAPONS[target.wep].name : target.wep;
-      setText("specName", `${tPrefix}${info ? info.n : "Player"} — ${target.hp} HP • ${wName}`);
+      setText("specName", `${tPrefix}${info ? info.n : "Operator"} — ${target.hp} HP • ${wName}`);
 
-      // Smooth 3rd-person orbit camera with wall collision clip protection
       const tx = target.pos.x, ty = target.pos.y + 1.55, tz = target.pos.z;
       const orbitYaw = P.yaw;
       const orbitPitch = clamp(P.pitch, -0.7, 0.55);
@@ -1711,17 +1988,22 @@ function buildSlots() {
   const order = availWeapons();
   box.innerHTML = order.map((id) => {
     const slotNum = WEAPONS[id].slot;
-    return `<div class="slot ${id === P.wep ? "act" : ""}"><span>${slotNum}</span>${WEAPON_ICONS[id]}</div>`;
+    const c4Cls = id === "c4" ? " c4-slot" : "";
+    return `<div class="slot${c4Cls} ${id === P.wep ? "act" : ""}">${WEAPON_ICONS[id]}<span>${slotNum}</span></div>`;
   }).join("");
 }
 function updateHUD(force) {
-  setText("hpVal", String(Math.max(0, Math.ceil(P.hp))));
+  const hpClamped = Math.max(0, Math.ceil(P.hp));
+  setText("hpVal", String(hpClamped));
   setText("armVal", String(Math.ceil(P.armor)));
-  $("hpBox").classList.toggle("low", P.hp < 25);
+  $("hpBox").classList.toggle("low", P.alive && P.hp < 26);
+  const hpFill = $("hpBarFill");
+  if (hpFill) hpFill.style.transform = `scaleX(${clamp(hpClamped / 100, 0, 1).toFixed(3)})`;
+
   const w = WEAPONS[P.wep], am = P.ammo[P.wep];
   setText("ammoMag", w.melee ? "∞" : w.utility ? "C4" : String(am.mag));
   setText("ammoRes", (w.melee || w.utility) ? "" : String(am.res));
-  setText("wepName", w.name + (P.reloading ? " - RELOADING" : w.utility ? " - HOLD [E] ON SITE" : ""));
+  setText("wepName", w.name + (P.reloading ? " • RELOADING" : w.utility ? " • HOLD [E] ON SITE" : ""));
   $("ammoBox").classList.toggle("low", !w.melee && !w.utility && am.mag <= Math.ceil(w.mag * 0.25));
   if (force) buildSlots();
 }
@@ -1734,7 +2016,7 @@ MAP.drawRadarBase(radarBase.getContext("2d"), RPPU);
 
 function drawRadar() {
   const W = radarCv.width, H = radarCv.height, cx0 = W / 2, cy0 = H / 2;
-  const scale = 1.75;
+  const scale = 1.78;
   const refX = P.alive ? P.x : camera.position.x;
   const refZ = P.alive ? P.z : camera.position.z;
   const refYaw = P.yaw;
@@ -1742,12 +2024,12 @@ function drawRadar() {
   rctx.clearRect(0, 0, W, H);
   rctx.save();
   rctx.beginPath(); rctx.arc(cx0, cy0, W / 2 - 2, 0, 6.2832); rctx.clip();
-  rctx.fillStyle = "#14100a"; rctx.fillRect(0, 0, W, H);
+  rctx.fillStyle = "#0b101a"; rctx.fillRect(0, 0, W, H);
   rctx.translate(cx0, cy0);
   rctx.rotate(refYaw);
   rctx.scale(scale / RPPU, scale / RPPU);
   rctx.translate(-(refX + MAP.HALF) * RPPU, -(refZ + MAP.HALF) * RPPU);
-  rctx.globalAlpha = 0.85;
+  rctx.globalAlpha = 0.88;
   rctx.drawImage(radarBase, 0, 0);
   rctx.globalAlpha = 1;
   rctx.restore();
@@ -1760,21 +2042,20 @@ function drawRadar() {
     return { sx: cx0 + rx * scale, sy: cy0 + rz * scale, out: Math.hypot(rx, rz) * scale > W / 2 - 7 };
   };
 
-  // Dropped or Planted C4 blip on radar
   if (S.mode === "bomb" && S.bomb) {
     if (S.bomb.planted && S.bomb.phase === "planted") {
       const pt = toRadar(S.bomb.planted.x, S.bomb.planted.z);
       if (!pt.out) {
         const pr = 5 + 3.5 * Math.abs(Math.sin(now * 0.01));
-        rctx.strokeStyle = "#ff3b30"; rctx.lineWidth = 2;
+        rctx.strokeStyle = "#f43f5e"; rctx.lineWidth = 2;
         rctx.beginPath(); rctx.arc(pt.sx, pt.sy, pr, 0, 6.2832); rctx.stroke();
-        rctx.fillStyle = "#ffd23a";
+        rctx.fillStyle = "#ffc600";
         rctx.beginPath(); rctx.arc(pt.sx, pt.sy, 3.8, 0, 6.2832); rctx.fill();
       }
     } else if (S.bomb.dropped && S.team === "T") {
       const pt = toRadar(S.bomb.dropped.x, S.bomb.dropped.z);
       if (!pt.out) {
-        rctx.fillStyle = "#ff8a1f"; rctx.strokeStyle = "#000"; rctx.lineWidth = 1.5;
+        rctx.fillStyle = "#f59e0b"; rctx.strokeStyle = "#000"; rctx.lineWidth = 1.5;
         rctx.fillRect(pt.sx - 4, pt.sy - 4, 8, 8); rctx.strokeRect(pt.sx - 4, pt.sy - 4, 8, 8);
       }
     }
@@ -1787,19 +2068,18 @@ function drawRadar() {
     const isMate = isTeamMode(S.mode) && S.team && r.team === S.team;
     const fired = now - r.lastShotAt < 1400;
     if (!isMate && !fired) continue;
-    rctx.fillStyle = isMate ? (S.team === "CT" ? "#4da6ff" : "#ffb833") : "#ff3b30";
+    rctx.fillStyle = isMate ? (S.team === "CT" ? "#28abff" : "#ffc600") : "#f43f5e";
     rctx.strokeStyle = r.hasBomb && isMate ? "#fff" : "#000";
     rctx.lineWidth = r.hasBomb && isMate ? 2.2 : 1.5;
     rctx.beginPath(); rctx.arc(pt.sx, pt.sy, isMate ? 4.5 : 4.2, 0, 6.2832); rctx.fill(); rctx.stroke();
   }
 
-  // facing cone + me
   const g = rctx.createRadialGradient(cx0, cy0, 0, cx0, cy0, 46);
-  g.addColorStop(0, "rgba(255,230,120,0.55)"); g.addColorStop(1, "rgba(255,230,120,0)");
+  g.addColorStop(0, "rgba(255,255,255,0.38)"); g.addColorStop(1, "rgba(255,255,255,0)");
   rctx.fillStyle = g;
   rctx.beginPath(); rctx.moveTo(cx0, cy0); rctx.arc(cx0, cy0, 46, -Math.PI / 2 - 0.62, -Math.PI / 2 + 0.62); rctx.closePath(); rctx.fill();
   if (P.alive) {
-    rctx.fillStyle = S.hasBomb ? "#ff4a3a" : "#fff"; rctx.strokeStyle = "#000"; rctx.lineWidth = 1.5;
+    rctx.fillStyle = S.hasBomb ? "#f43f5e" : "#fff"; rctx.strokeStyle = "#000"; rctx.lineWidth = 1.5;
     rctx.beginPath(); rctx.moveTo(cx0, cy0 - 6); rctx.lineTo(cx0 + 4.5, cy0 + 5); rctx.lineTo(cx0 - 4.5, cy0 + 5); rctx.closePath(); rctx.fill(); rctx.stroke();
   }
 }
@@ -1844,11 +2124,25 @@ function updateNameTags() {
 let lastT = performance.now();
 let orbit = 0;
 let frameCount = 0;
+let fpsAcc = 0, fpsFrames = 0;
 
 function frame(nowMs) {
   requestAnimationFrame(frame);
-  const dt = Math.min(0.05, (nowMs - lastT) / 1000);
+  const rawDt = (nowMs - lastT) / 1000;
+  const dt = Math.min(0.05, rawDt);
   lastT = nowMs;
+
+  // Rolling FPS counter + GPU scaleX mic level meters
+  fpsAcc += rawDt; fpsFrames++;
+  if (fpsAcc >= 0.5) {
+    setText("fpsVal", String(Math.min(240, Math.round(fpsFrames / fpsAcc))));
+    fpsAcc = 0; fpsFrames = 0;
+  }
+  const lvl = voice.micLevel || 0;
+  const hudFill = $("voiceMeterFill");
+  if (hudFill) hudFill.style.transform = `scaleX(${lvl.toFixed(3)})`;
+  const lobFill = $("lobbyMicFill");
+  if (lobFill) lobFill.style.transform = `scaleX(${lvl.toFixed(3)})`;
 
   if (S.playing && S.joined) {
     updateBombWorldAndPrompts(dt, nowMs);
@@ -1866,20 +2160,28 @@ function frame(nowMs) {
     drawRadar();
     $("prot").classList.toggle("hidden", !(P.prot && P.alive));
     frameCount++;
-    if (isTeamMode(S.mode) && (frameCount % 6 === 0)) updateMatchHud();
+    if (isTeamMode(S.mode) && (frameCount % 4 === 0)) updateMatchHud();
     if (S.sbShown && (frameCount % 30 === 0)) renderScoreboard();
     sun.position.set(camera.position.x + sunDirV.x * 120, sunDirV.y * 120, camera.position.z + sunDirV.z * 120);
     sun.target.position.set(camera.position.x, 0, camera.position.z);
   } else {
-    orbit += dt * 0.12;
-    const R = 96, Hh = 44;
+    orbit += dt * 0.1;
+    const R = 94, Hh = 42;
     camera.position.set(Math.cos(orbit) * R, Hh, Math.sin(orbit) * R);
     camera.lookAt(0, 2, 0);
     if (camera.fov !== 58) { camera.fov = 58; camera.updateProjectionMatrix(); }
     sun.position.set(sunDirV.x * 120, sunDirV.y * 120, sunDirV.z * 120);
     sun.target.position.set(0, 0, 0);
     if (prevModel) {
-      prevModel.root.rotation.y += dt * 0.9;
+      if (!prevDrag) {
+        if (Math.abs(prevVel) > 0.0005) {
+          prevYaw += prevVel;
+          prevVel *= 0.92;
+        } else {
+          prevYaw += dt * 0.55;
+        }
+      }
+      prevModel.root.rotation.y = prevYaw;
       prevModel.update(dt, { speed: 0, crouch: false, alive: true, pitch: 0, prot: false, hasBomb: selMode === "bomb" && selTeam === "T" });
       prevRenderer.render(prevScene, prevCam);
     }
