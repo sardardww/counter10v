@@ -43,15 +43,25 @@ const BOMB_DEFUSE_MS = 5000;         // 5.0s hold E to defuse
 const BOMB_POST_ROUND_MS = 5000;     // 5.0s post-round banner
 const BOMB_INTERMISSION_MS = 8000;   // 8.0s match end celebration
 
-const MODES = ["bomb", "tdm", "ffa", "bots"];
+const MODES = ["bomb", "1v1", "tdm", "ffa", "bots"];
+const DUEL_ROUNDS_TO_WIN = 9;
+const DUEL_FREEZE_MS = 2000;
+const DUEL_ROUND_MS = 60 * 1000;
+const DUEL_POST_ROUND_MS = 2800;
+const DUEL_INTERMISSION_MS = 5500;
 const BOT_NAMES = ["Sandstorm", "Rusty", "Nomad", "Scorpion", "Dune", "Mirage", "Tuco", "Cactus", "Bedouin", "Camel", "Oasis", "Pharaoh"];
 const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4"];
 
 let MAPLIB = null;
+let MAP1V1 = null;
 let W = null; // WEAPONS
 let RANKLIB = null;
 let io = null;
 let ready = null;
+
+function mapFor(room) {
+  return room && room.mode === "1v1" && MAP1V1 ? MAP1V1 : MAPLIB;
+}
 
 const G = (globalThis.__dustArena = globalThis.__dustArena || {});
 
@@ -121,7 +131,7 @@ const round2 = (v) => Math.round(v * 100) / 100;
 const now = () => Date.now();
 
 function isTeamMode(m) {
-  return m === "bomb" || m === "tdm";
+  return m === "bomb" || m === "tdm" || m === "1v1";
 }
 function validateMandatoryName(n) {
   return String(n || "").replace(/[^\p{L}\p{N} _\-.]/gu, "").replace(/\s+/g, " ").trim().slice(0, 16);
@@ -214,6 +224,7 @@ function makeRoom(mode) {
 }
 const rooms = {
   bomb: makeRoom("bomb"),
+  "1v1": makeRoom("1v1"),
   tdm: makeRoom("tdm"),
   ffa: makeRoom("ffa"),
   bots: makeRoom("bots"),
@@ -511,10 +522,10 @@ function isSameTeam(a, b) {
 }
 
 function pickSpawn(room, self, slotIndex) {
-  if (room.mode === "bomb" && self.team && MAPLIB.MAP.teamSpawns && MAPLIB.MAP.teamSpawns[self.team]) {
-    const tPool = MAPLIB.MAP.teamSpawns[self.team];
+  const ML = mapFor(room);
+  if ((room.mode === "bomb" || room.mode === "1v1") && self.team && ML.MAP.teamSpawns && ML.MAP.teamSpawns[self.team]) {
+    const tPool = ML.MAP.teamSpawns[self.team];
     if (typeof slotIndex === "number") return tPool[slotIndex % tPool.length];
-    // Pick least crowded team spawn
     let best = tPool[0], bestD = -1;
     for (const s of tPool) {
       let minD = Infinity;
@@ -527,7 +538,7 @@ function pickSpawn(room, self, slotIndex) {
     return best;
   }
 
-  const spawns = MAPLIB.MAP.spawns;
+  const spawns = ML.MAP.spawns;
   let pool = spawns;
   if (room.mode === "tdm" && self.team) {
     const side = (MAPLIB.MAP.teamSpawns && MAPLIB.MAP.teamSpawns[self.team]) ||
@@ -557,10 +568,10 @@ function spawnPlayer(p, slotIndex) {
   p.spawnPos = { x: s.x, y: s.y, z: s.z };
   p.vx = p.vy = p.vz = 0; p.onGround = true; p.crouch = false; p.h = 1.8;
   // Face toward map center / objectives (T faces North 0, CT faces South PI)
-  p.yaw = room.mode === "bomb" ? (p.team === "CT" ? Math.PI : 0) : Math.atan2(s.x, s.z);
+  p.yaw = (room.mode === "bomb" || room.mode === "1v1") ? (p.team === "CT" ? Math.PI : 0) : Math.atan2(s.x, s.z);
   p.pitch = 0;
   p.hp = 100; p.armor = 100; p.alive = true;
-  p.protUntil = room.mode === "bomb" ? 0 : now() + PROTECT_MS;
+  p.protUntil = (room.mode === "bomb" || room.mode === "1v1") ? 0 : now() + PROTECT_MS;
   p.ammo = freshAmmo();
   p.reloadEnd = 0; p.reloadWep = null;
   p.nextFire = now() + 300;
@@ -625,11 +636,64 @@ function posAt(p, t) {
 // ----------------------------------------------------------------------------
 function canFightInRoom(room) {
   if (room.mode === "tdm") return room.matchPhase !== "ended";
+  if (room.mode === "1v1") return room.matchPhase !== "freeze" && room.matchPhase !== "match_end";
   if (room.mode === "bomb") {
     const ph = room.bomb.phase;
     return ph === "live" || ph === "planted" || ph === "round_end";
   }
   return true;
+}
+
+// ----------------------------------------------------------------------------
+//  1v1 AIM Duel Helpers (First to 9 rounds)
+// ----------------------------------------------------------------------------
+function duelPayload(room) {
+  const t = now();
+  const tc = teamCounts(room);
+  return {
+    round: room.duelRound || 1,
+    phase: room.matchPhase === "ended" ? "match_end" : (room.matchPhase || "live"),
+    score: { CT: room.teamScore.CT, T: room.teamScore.T },
+    limit: DUEL_ROUNDS_TO_WIN,
+    remMs: room.matchEndsAt ? Math.max(0, room.matchEndsAt - t) : DUEL_ROUND_MS,
+    winner: room.matchWinner || "",
+    mvp: room.matchMvp || "",
+    ctAlive: tc.ctAlive,
+    tAlive: tc.tAlive,
+  };
+}
+function startDuelRound(room, announce) {
+  if (roomHumanCount(room) === 0) {
+    room.teamScore = { CT: 0, T: 0 };
+    room.duelRound = 1;
+    room.matchPhase = "waiting";
+    room.matchEndsAt = 0;
+    return;
+  }
+  room.matchPhase = "freeze";
+  room.matchEndsAt = now() + DUEL_FREEZE_MS;
+  room.matchWinner = "";
+  let ctI = 0, tI = 0;
+  for (const p of room.players.values()) {
+    p.respawnAt = 0;
+    spawnPlayer(p, p.team === "CT" ? ctI++ : tI++);
+  }
+  io.to(room.key).emit("duel", duelPayload(room));
+  if (announce) io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: announce, sys: 1 });
+}
+function endDuelRound(room, winner, reason) {
+  if (room.matchPhase === "round_end" || room.matchPhase === "match_end") return;
+  if (winner === "CT" || winner === "T") room.teamScore[winner]++;
+  room.matchWinner = winner;
+  room.matchMvp = reason;
+  if (room.teamScore.CT >= DUEL_ROUNDS_TO_WIN || room.teamScore.T >= DUEL_ROUNDS_TO_WIN) {
+    room.matchPhase = "match_end";
+    room.matchEndsAt = now() + DUEL_INTERMISSION_MS;
+  } else {
+    room.matchPhase = "round_end";
+    room.matchEndsAt = now() + DUEL_POST_ROUND_MS;
+  }
+  io.to(room.key).emit("duel", duelPayload(room));
 }
 
 function applyDamage(victim, attacker, dmg, hs, weaponId, dist) {
@@ -662,7 +726,7 @@ function killPlayer(victim, killer, weaponId, hs, dist) {
 
   victim.alive = false; victim.hp = 0;
   victim.deaths++; victim.streak = 0;
-  victim.respawnAt = room.mode === "bomb" ? 0 : now() + RESPAWN_MS;
+  victim.respawnAt = (room.mode === "bomb" || room.mode === "1v1") ? 0 : now() + RESPAWN_MS;
   victim.reloadEnd = 0;
 
   const isC4Blast = weaponId === "c4";
@@ -719,6 +783,9 @@ function killPlayer(victim, killer, weaponId, hs, dist) {
     if (room.teamScore.CT >= TDM_SCORE_LIMIT || room.teamScore.T >= TDM_SCORE_LIMIT) {
       endTdmMatch(room, "Score limit reached.");
     }
+  } else if (room.mode === "1v1") {
+    const winSide = victim.team === "CT" ? "T" : "CT";
+    endDuelRound(room, winSide, self ? "Fall damage" : `${killer.name} won the duel!`);
   } else if (room.mode === "bomb") {
     checkBombElimination(room);
     broadcastBomb(room);
@@ -735,7 +802,7 @@ function fireBullet(shooter, dir, weaponId) {
   const [dx, dy, dz] = dir;
   const t = now();
   const rewind = shooter.bot ? 0 : clamp(shooter.ping / 2 + 100, 0, 300);
-  const world = MAPLIB.rayWorld(ox, oy, oz, dx, dy, dz, wdef.range);
+  const world = mapFor(room).rayWorld(ox, oy, oz, dx, dy, dz, wdef.range);
   let bestT = world ? world.t : wdef.range;
   let hit = null;
   for (const v of room.players.values()) {
@@ -835,7 +902,7 @@ function doMelee(p, kind) {
     if (d > wd.range + 0.4 || d < 1e-3) continue;
     if ((dx * fwd[0] + dz * fwd[1]) / d < 0.45) continue;
     if (Math.abs(v.y - p.y) > 1.6) continue;
-    if (!MAPLIB.lineOfSight(ex, ey, ez, v.x, v.y + 1.0, v.z)) continue;
+    if (!mapFor(room).lineOfSight(ex, ey, ez, v.x, v.y + 1.0, v.z)) continue;
     if (d < bd) { bd = d; best = v; }
   }
   const msg = { a: p.id, kind, h: null };
@@ -1216,6 +1283,36 @@ function tick() {
 
     if (mode === "bomb") {
       if (!stepBombRoom(room, t)) continue;
+    } else if (mode === "1v1") {
+      if (!hasHumans) {
+        room.teamScore = { CT: 0, T: 0 };
+        room.duelRound = 1;
+        room.matchPhase = "waiting";
+        room.matchEndsAt = 0;
+        continue;
+      }
+      if (room.matchPhase === "waiting") {
+        room.duelRound = 1;
+        startDuelRound(room, "AIM 1v1 Duel LIVE — First to " + DUEL_ROUNDS_TO_WIN + " rounds!");
+      } else if (room.matchPhase === "freeze" && t >= room.matchEndsAt) {
+        room.matchPhase = "live";
+        room.matchEndsAt = t + DUEL_ROUND_MS;
+        io.to(room.key).emit("duel", duelPayload(room));
+      } else if (room.matchPhase === "live" && t >= room.matchEndsAt) {
+        const tc = teamCounts(room);
+        endDuelRound(room, tc.ctAlive >= tc.tAlive ? "CT" : "T", "Time expired");
+      } else if (room.matchPhase === "round_end" && t >= room.matchEndsAt) {
+        room.duelRound = (room.duelRound || 1) + 1;
+        startDuelRound(room);
+      } else if (room.matchPhase === "match_end" && t >= room.matchEndsAt) {
+        room.teamScore = { CT: 0, T: 0 };
+        room.duelRound = 1;
+        startDuelRound(room, "New 1v1 Duel started!");
+      }
+      if (t - room.lastTdmSync >= 1000) {
+        room.lastTdmSync = t;
+        io.to(room.key).emit("duel", duelPayload(room));
+      }
     } else if (mode === "tdm") {
       if (!hasHumans) {
         if (room.matchEndsAt !== 0 || room.teamScore.CT || room.teamScore.T) {
@@ -1242,7 +1339,7 @@ function tick() {
     for (const p of room.players.values()) {
       if (p.reloadEnd && p.reloadEnd <= t) finishReload(p);
       if (!p.alive) {
-        if (mode !== "bomb" && p.respawnAt && t >= p.respawnAt && (p.bot || p.sock)) {
+        if (mode !== "bomb" && mode !== "1v1" && p.respawnAt && t >= p.respawnAt && (p.bot || p.sock)) {
           p.respawnAt = 0;
           spawnPlayer(p);
         }
@@ -1297,15 +1394,17 @@ function teamRoomList(room) {
 
 function lobbyInfo() {
   const bombH = roomHumanCount(rooms.bomb);
+  const duelH = roomHumanCount(rooms["1v1"]);
   const tdmH = roomHumanCount(rooms.tdm);
   const ffaH = roomHumanCount(rooms.ffa);
   const botsH = roomHumanCount(rooms.bots);
   const botsB = roomBotCount(rooms.bots);
   return {
-    humans: bombH + tdmH + ffaH + botsH,
+    humans: bombH + duelH + tdmH + ffaH + botsH,
     bots: botsB,
     modes: {
       bomb: { humans: bombH, ...teamRoomList(rooms.bomb), ...bombPayload(rooms.bomb) },
+      "1v1": { humans: duelH, ...teamRoomList(rooms["1v1"]), ...duelPayload(rooms["1v1"]) },
       tdm: { humans: tdmH, ...teamRoomList(rooms.tdm), ...tdmPayload(rooms.tdm) },
       ffa: { humans: ffaH },
       bots: { humans: botsH, bots: botsB },
@@ -1348,6 +1447,18 @@ function onConnection(sock) {
     if (mode === "bots") {
       balanceBots();
       spawnPlayer(p);
+    } else if (mode === "1v1") {
+      // Auto-assign opposite faction if both are picked
+      const tc = teamCounts(room);
+      if (tc.ctTotal > 0 && tc.tTotal === 0) p.team = "T";
+      else if (tc.tTotal > 0 && tc.ctTotal === 0) p.team = "CT";
+      p.wep = p.team === "CT" ? "m4a1" : "ak47";
+      if (wasEmpty || room.matchPhase === "waiting") {
+        room.duelRound = 1;
+        startDuelRound(room, "1v1 Aim Arena ready! Waiting for opponent...");
+      } else {
+        startDuelRound(room, `${p.name} joined! 1v1 Duel starting!`);
+      }
     } else if (mode === "tdm") {
       if (wasEmpty || !room.matchEndsAt) {
         room.matchPhase = "live";
@@ -1387,6 +1498,7 @@ function onConnection(sock) {
         id: p.id, name: p.name, mode, team: p.team, t: now(),
         roster: roster(room),
         tdm: mode === "tdm" ? tdmPayload(room) : null,
+        duel: mode === "1v1" ? duelPayload(room) : null,
         bomb: mode === "bomb" ? bombPayload(room) : null,
         you: { x: p.x, y: p.y, z: p.z, yaw: p.yaw, hp: p.hp, armor: p.armor, ammo: p.ammo, wep: p.wep, team: p.team, alive: p.alive },
       });
@@ -1524,8 +1636,8 @@ function onConnection(sock) {
     const dt = clamp((t - p.lastState) / 1000, 0.005, 0.3);
     p.lastState = t;
 
-    // Freeze time lock in Bomb mode: allow looking & crouching, lock position at spawn
-    if (p.mode === "bomb" && p.room.bomb.phase === "freeze") {
+    // Freeze time lock in Bomb / 1v1 mode: allow looking & crouching, lock position at spawn
+    if ((p.mode === "bomb" && p.room.bomb.phase === "freeze") || (p.mode === "1v1" && p.room.matchPhase === "freeze")) {
       p.x = p.spawnPos.x; p.y = p.spawnPos.y; p.z = p.spawnPos.z;
       p.yaw = num(s.yaw, p.yaw); p.pitch = clamp(num(s.pitch, p.pitch), -1.5, 1.5);
       p.crouch = !!s.c;
@@ -1534,7 +1646,9 @@ function onConnection(sock) {
     }
 
     p.budget = Math.min(p.budget + dt * 11.5, 3.5);
-    let nx = clamp(num(s.x, p.x), -69, 69), nz = clamp(num(s.z, p.z), -69, 69), ny = clamp(num(s.y, p.y), -2, 40);
+    const limX = p.mode === "1v1" ? 17.5 : 69;
+    const limZ = p.mode === "1v1" ? 11.5 : 69;
+    let nx = clamp(num(s.x, p.x), -limX, limX), nz = clamp(num(s.z, p.z), -limZ, limZ), ny = clamp(num(s.y, p.y), -2, 40);
     const dist = Math.hypot(nx - p.x, nz - p.z);
     if (dist > p.budget) {
       const k = p.budget / dist;
@@ -1623,11 +1737,12 @@ function onConnection(sock) {
 //  Boot / attach
 // ----------------------------------------------------------------------------
 async function boot() {
-  if (G.booted) { MAPLIB = G.MAPLIB; W = G.W; RANKLIB = G.RANKLIB; return; }
+  if (G.booted) { MAPLIB = G.MAPLIB; MAP1V1 = G.MAP1V1; W = G.W; RANKLIB = G.RANKLIB; return; }
   MAPLIB = await import(pathToFileURL(path.join(ROOT, "public/js/map.js")).href);
+  MAP1V1 = await import(pathToFileURL(path.join(ROOT, "public/js/map1v1.js")).href);
   const wl = await import(pathToFileURL(path.join(ROOT, "public/js/weapons.js")).href);
   W = wl.WEAPONS; RANKLIB = wl;
-  G.MAPLIB = MAPLIB; G.W = W; G.RANKLIB = RANKLIB;
+  G.MAPLIB = MAPLIB; G.MAP1V1 = MAP1V1; G.W = W; G.RANKLIB = RANKLIB;
   loadLeaderboard();
   G.booted = true;
   for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { flushLeaderboard(); process.exit(0); });

@@ -393,6 +393,14 @@ kbd {
   background: linear-gradient(180deg, rgba(255, 198, 0, 0.15), rgba(255, 198, 0, 0.04));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
+.mode-btn.wide {
+  grid-column: 1 / -1;
+}
+.mode-btn .m-badge.duel {
+  background: rgba(40, 171, 255, 0.2);
+  border-color: rgba(40, 171, 255, 0.55);
+  color: #bae6fd;
+}
 .mode-btn .m-badge {
   position: absolute;
   top: 8px;

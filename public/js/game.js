@@ -9,11 +9,14 @@ import * as THREE from "three";
 import { io } from "/vendor/socket.io.esm.min.js";
 import { createTextures } from "./textures.js";
 import { AudioEngine } from "./audio.js";
-import * as MAP from "./map.js";
+import * as DUST_MAP from "./map.js";
+import * as AIM_MAP from "./map1v1.js";
 import { WEAPONS, WEAPON_ORDER, SKINS, RANKS, rankIndex, WEAPON_ICONS, HEADSHOT_ICON, buildGunModel, ViewModel } from "./weapons.js";
 import { Effects } from "./effects.js";
 import { createPlayerModel } from "./models.js";
 import { VoiceChat } from "./voice.js";
+
+let MAP = DUST_MAP;
 
 // ----------------------------------------------------------------------------
 //  helpers
@@ -24,9 +27,10 @@ const lerp = (a, b, t) => a + (b - a) * t;
 const lerpAngle = (a, b, t) => { let d = ((b - a + Math.PI * 3) % (Math.PI * 2)) - Math.PI; return a + d * t; };
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const hex = (n) => "#" + n.toString(16).padStart(6, "0");
-const isTeamMode = (m) => m === "bomb" || m === "tdm";
+const isTeamMode = (m) => m === "bomb" || m === "tdm" || m === "1v1";
 const MODE_LABELS = {
   bomb: "CS2 Bomb Defusal • MR12",
+  "1v1": "1v1 Aim Arena • First to 9",
   tdm: "Team Deathmatch • CT vs T",
   ffa: "Free-For-All • Solo PvP",
   bots: "Bot Practice • AI Warmup",
@@ -47,7 +51,7 @@ try { const old = localStorage.getItem("dust16.nick"); if (old && !settings.name
 
 try {
   const urlMode = new URLSearchParams(location.search).get("mode") || location.hash.replace("#", "");
-  if (["bomb", "tdm", "ffa", "bots"].includes(urlMode)) settings.cs2Mode = urlMode;
+  if (["bomb", "1v1", "tdm", "ffa", "bots"].includes(urlMode)) settings.cs2Mode = urlMode;
 } catch (e) { /* ignore */ }
 
 // ----------------------------------------------------------------------------
@@ -112,7 +116,17 @@ const clouds = [];
   }
 }
 
-MAP.buildMapScene(THREE, tex, scene);
+const dustMapBuilt = DUST_MAP.buildMapScene(THREE, tex, scene);
+const aimMapBuilt = AIM_MAP.buildMapScene(THREE, tex, scene);
+aimMapBuilt.group.visible = false;
+
+function setActiveMap(mode) {
+  const is1v1 = mode === "1v1";
+  MAP = is1v1 ? AIM_MAP : DUST_MAP;
+  dustMapBuilt.group.visible = !is1v1;
+  aimMapBuilt.group.visible = is1v1;
+  rebuildRadarBase();
+}
 
 // 3D World C4 Bomb prop (for planted or dropped C4 on the ground)
 const worldBomb = (() => {
@@ -169,7 +183,7 @@ resize();
 // ----------------------------------------------------------------------------
 const S = {
   playing: false, joined: false, paused: false, myId: 0, myName: "",
-  mode: "bomb", team: "", tdm: null, tdmRecvAt: 0,
+  mode: "bomb", team: "", tdm: null, tdmRecvAt: 0, duel: null, duelRecvAt: 0,
   bomb: null, bombRecvAt: 0, hasBomb: false,
   isPlanting: false, isDefusing: false, plantKeyStep: 0, nextPlantBeepAt: 0, nextC4BeepAt: 0, nextDefuseSfxAt: 0,
   specIdx: 0, specTargetId: 0, shake: 0,
@@ -355,7 +369,7 @@ function rankBadge(i, size = 24) {
 const nickInput = $("nick");
 nickInput.value = settings.name || "";
 let selSkin = settings.skin | 0;
-let selMode = ["bomb", "tdm", "ffa", "bots"].includes(settings.cs2Mode) ? settings.cs2Mode : "bomb";
+let selMode = ["bomb", "1v1", "tdm", "ffa", "bots"].includes(settings.cs2Mode) ? settings.cs2Mode : "bomb";
 let selTeam = settings.team === "T" ? "T" : "CT";
 
 function sanitizeNickClient(v) {
@@ -401,6 +415,8 @@ function updateLobbyTeamPreview() {
   const sc = md.score || { CT: 0, T: 0 };
   if (selMode === "bomb") {
     $("lobbyTdmScore").textContent = `CT ${sc.CT} : ${sc.T} T • R${md.round || 1}`;
+  } else if (selMode === "1v1") {
+    $("lobbyTdmScore").textContent = `CT ${sc.CT} : ${sc.T} T • DUEL R${md.round || 1}`;
   } else {
     $("lobbyTdmScore").textContent = `CT ${sc.CT} : ${sc.T} T • ${fmtTime(md.remMs ?? 600000)}`;
   }
@@ -550,6 +566,7 @@ async function pollLobby() {
     $("online").innerHTML = `<span class="dot"></span> <b>${d.humans}</b> Online`;
     if (d.modes) {
       if (d.modes.bomb) $("modeBombCnt").textContent = `${d.modes.bomb.humans} online • Site A & B`;
+      if (d.modes["1v1"]) $("modeDuelCnt").textContent = `${d.modes["1v1"].humans} online • Symmetric 1v1 • First to 9`;
       if (d.modes.tdm) $("modeTdmCnt").textContent = `${d.modes.tdm.humans} online • CT vs T`;
       if (d.modes.ffa) $("modeFfaCnt").textContent = `${d.modes.ffa.humans} online • Solo PvP`;
       if (d.modes.bots) $("modeBotsCnt").textContent = `${d.modes.bots.humans}P + ${d.modes.bots.bots} AI Bots`;
@@ -711,12 +728,14 @@ function sendJoinRequest(name) {
     S.myName = r.name || name;
     S.joined = true;
     S.mode = r.mode || selMode;
+    setActiveMap(S.mode);
     S.team = r.team || "";
     S.clockOff = Date.now() - r.t;
     S.clockInit = false;
     S.roundKills = [];
     renderKillCards();
     if (r.tdm) onTdm(r.tdm);
+    if (r.duel) onDuel(r.duel);
     if (r.bomb) onBomb(r.bomb);
     setRoster(r.roster);
     if (r.you && r.you.alive === false) {
@@ -761,6 +780,7 @@ function connect(name) {
   socket.on("corr", (d) => { P.x = d.x; P.y = d.y; P.z = d.z; P.vx = P.vz = 0; });
   socket.on("chat", onChat);
   socket.on("tdm", onTdm);
+  socket.on("duel", onDuel);
   socket.on("bomb", onBomb);
   socket.on("bomb:event", onBombEvent);
   socket.on("reloading", (d) => { const r = remotes.get(d.id); if (r) { const sp = spatialFor(r.pos.x, r.pos.y, r.pos.z); if (sp.vol > 0.05) audio.click(0.35 * sp.vol, 0, 1000); } });
@@ -850,6 +870,12 @@ function onTdm(d) {
   updateMatchHud();
 }
 
+function onDuel(d) {
+  S.duel = d;
+  S.duelRecvAt = performance.now();
+  updateMatchHud();
+}
+
 function onBomb(d) {
   S.bomb = d;
   S.bombRecvAt = performance.now();
@@ -908,6 +934,40 @@ function onBombEvent(ev) {
 
 function updateMatchHud() {
   const fuseBar = $("c4FuseBar");
+
+  if (S.mode === "1v1" && S.duel) {
+    const d = S.duel;
+    const elapsed = performance.now() - S.duelRecvAt;
+    const rem = Math.max(0, (d.remMs || 0) - elapsed);
+    const sc = d.score || { CT: 0, T: 0 };
+    setText("tdmCTScore", String(sc.CT));
+    setText("tdmTScore", String(sc.T));
+    renderAlivePips("ctPips", "ct", d.ctAlive ?? 0, 1);
+    renderAlivePips("tPips", "t", d.tAlive ?? 0, 1);
+    $("tdmMidBox").classList.remove("planted");
+    setText("tdmTimer", d.phase === "freeze" ? `00:0${Math.max(1, Math.ceil(rem / 1000))}` : fmtTime(rem));
+    $("tdmTimer").classList.toggle("low", d.phase === "live" && rem < 10000);
+    setText("tdmMeta", d.phase === "freeze" ? `DUEL R${d.round} • READY` : `1v1 R${d.round} • TO ${d.limit || 9}`);
+    if (fuseBar) fuseBar.style.transform = `scaleX(${clamp(rem / (d.phase === "freeze" ? 2000 : 60000), 0, 1).toFixed(3)})`;
+
+    const endEl = $("tdmEnd");
+    if (d.phase === "round_end" || d.phase === "match_end") {
+      endEl.classList.remove("hidden", "ct", "t");
+      if (d.winner === "CT") endEl.classList.add("ct");
+      else if (d.winner === "T") endEl.classList.add("t");
+      $("tdmEndTitle").textContent = d.phase === "match_end"
+        ? (d.winner === "CT" ? "CT WINS THE 1v1 MATCH" : "T WINS THE 1v1 MATCH")
+        : (d.winner === "CT" ? "CT WINS ROUND" : "T WINS ROUND");
+      $("tdmEndScore").textContent = `CT ${sc.CT}  :  ${sc.T} T`;
+      $("tdmEndMvp").textContent = d.mvp || "";
+      $("tdmEndNext").textContent = d.phase === "match_end"
+        ? `New duel in ${Math.max(1, Math.ceil(rem / 1000))}s`
+        : `Round ${d.round + 1} in ${Math.max(1, Math.ceil(rem / 1000))}s`;
+    } else {
+      endEl.classList.add("hidden");
+    }
+    return;
+  }
 
   if (S.mode === "tdm" && S.tdm) {
     const elapsed = performance.now() - S.tdmRecvAt;
@@ -1625,6 +1685,7 @@ function curSpread() {
 
 function canCombatNow() {
   if (S.mode === "tdm" && S.tdm && S.tdm.phase === "ended") return false;
+  if (S.mode === "1v1" && S.duel && (S.duel.phase === "freeze" || S.duel.phase === "match_end")) return false;
   if (S.mode === "bomb" && S.bomb) {
     const ph = S.bomb.phase;
     if (ph === "freeze" || ph === "waiting" || ph === "match_end") return false;
@@ -1823,7 +1884,7 @@ function updateLocal(dt) {
     return;
   }
 
-  const inFreeze = S.mode === "bomb" && S.bomb && S.bomb.phase === "freeze";
+  const inFreeze = (S.mode === "bomb" && S.bomb && S.bomb.phase === "freeze") || (S.mode === "1v1" && S.duel && S.duel.phase === "freeze");
   const busyBomb = S.isPlanting || S.isDefusing;
 
   const w = WEAPONS[P.wep];
@@ -1870,7 +1931,9 @@ function updateLocal(dt) {
     let landed = 0;
     for (let i = 0; i < steps; i++) { MAP.moveEntity(phys, dt / steps); if (phys.landSpeed > landed) landed = phys.landSpeed; }
     P.x = phys.x; P.y = phys.y; P.z = phys.z; P.vx = phys.vx; P.vy = phys.vy; P.vz = phys.vz; P.onGround = phys.onGround;
-    P.x = clamp(P.x, -69, 69); P.z = clamp(P.z, -69, 69);
+    const limX = S.mode === "1v1" ? 17.5 : 69;
+    const limZ = S.mode === "1v1" ? 11.5 : 69;
+    P.x = clamp(P.x, -limX, limX); P.z = clamp(P.z, -limZ, limZ);
     if (P.y < -20) { P.y = 0; }
     P.speedH = Math.hypot(P.vx, P.vz);
 
@@ -2011,12 +2074,18 @@ function updateHUD(force) {
 const radarCv = $("radar"), rctx = radarCv.getContext("2d");
 const RPPU = 3;
 const radarBase = document.createElement("canvas");
-radarBase.width = radarBase.height = MAP.HALF * 2 * RPPU;
-MAP.drawRadarBase(radarBase.getContext("2d"), RPPU);
+function rebuildRadarBase() {
+  const sz = MAP.HALF * 2 * (MAP === AIM_MAP ? 5 : RPPU);
+  radarBase.width = radarBase.height = sz;
+  MAP.drawRadarBase(radarBase.getContext("2d"), MAP === AIM_MAP ? 5 : RPPU);
+}
+rebuildRadarBase();
 
 function drawRadar() {
   const W = radarCv.width, H = radarCv.height, cx0 = W / 2, cy0 = H / 2;
-  const scale = 1.78;
+  const is1v1 = MAP === AIM_MAP;
+  const rppu = is1v1 ? 5 : RPPU;
+  const scale = is1v1 ? 4.2 : 1.78;
   const refX = P.alive ? P.x : camera.position.x;
   const refZ = P.alive ? P.z : camera.position.z;
   const refYaw = P.yaw;
@@ -2027,8 +2096,8 @@ function drawRadar() {
   rctx.fillStyle = "#0b101a"; rctx.fillRect(0, 0, W, H);
   rctx.translate(cx0, cy0);
   rctx.rotate(refYaw);
-  rctx.scale(scale / RPPU, scale / RPPU);
-  rctx.translate(-(refX + MAP.HALF) * RPPU, -(refZ + MAP.HALF) * RPPU);
+  rctx.scale(scale / rppu, scale / rppu);
+  rctx.translate(-(refX + MAP.HALF) * rppu, -(refZ + MAP.HALF) * rppu);
   rctx.globalAlpha = 0.88;
   rctx.drawImage(radarBase, 0, 0);
   rctx.globalAlpha = 1;
