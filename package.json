@@ -1,7 +1,7 @@
 {
-  "name": "dust-16-arena",
-  "version": "1.0.0",
-  "description": "Multiplayer 3D browser FFA FPS inspired by Counter-Strike 1.6 on a Dust 2 desert map.",
+  "name": "counter10v",
+  "version": "2.0.0",
+  "description": "Multiplayer 3D browser CS2 Dust Arena with Bomb Defusal mode, mandatory nickname entry, and Team/All Voice Chat for 10-20 friends.",
   "main": "server.js",
   "engines": {
     "node": ">=18.0.0"

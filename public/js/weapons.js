@@ -4,7 +4,7 @@
 //  The stat tables are pure data; THREE is always passed in by the caller.
 // ============================================================================
 
-export const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife"];
+export const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4"];
 
 function pattern(n, p0, p1, yawAmp, seedShift) {
   const out = [];
@@ -51,6 +51,12 @@ export const WEAPONS = {
     spreadStand: 0, spreadMove: 0, spreadAir: 0, spreadPerShot: 0, spreadMax: 0, freeShots: 0, crouchMul: 1,
     recoil: [{ p: 0, y: 0 }], recoilRecover: 8, kickBack: 0, color: 0xffffff,
   },
+  c4: {
+    id: "c4", slot: 6, name: "C4 Explosive", mag: 1, reserve: 0, rpm: 60, auto: false, reload: 0, speed: 1.04,
+    dmg: 0, hs: 0, armorPen: 1, range: 0, utility: true, special: true, interval: 0.5,
+    spreadStand: 0, spreadMove: 0, spreadAir: 0, spreadPerShot: 0, spreadMax: 0, freeShots: 0, crouchMul: 1,
+    recoil: [{ p: 0, y: 0 }], recoilRecover: 8, kickBack: 0, color: 0xff4a3a,
+  },
 };
 for (const w of Object.values(WEAPONS)) if (!w.interval) w.interval = 60 / w.rpm;
 
@@ -86,6 +92,7 @@ export const WEAPON_ICONS = {
   awp: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M0 8h12l1-1h12l1-2h6l1 2h14v2H33l-1 1H14l-1 3h-3l1-3H5L3 12H0z"/></svg>',
   deagle: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M14 4h24v4H25l-2 1h-4l-1 5h-5l1-5h-2z"/></svg>',
   knife: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M3 11 28 3l9 2 8 3-10 1-8 3H20l-3 1H5z"/></svg>',
+  c4: '<svg class="wicon" viewBox="0 0 48 16"><rect x="10" y="2" width="28" height="12" rx="2" fill="currentColor"/><rect x="14" y="4" width="10" height="5" fill="#111"/><circle cx="32" cy="7" r="2.2" fill="#ff3b30"/></svg>',
   fall: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M20 2h8v4l4 6h-6v2h-4v-2h-6l4-6z"/></svg>',
 };
 export const HEADSHOT_ICON = '<svg class="wicon hs" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="8" r="1.8" fill="currentColor"/><path d="M8 0v4M8 12v4M0 8h4M12 8h4" stroke="currentColor" stroke-width="1.5"/></svg>';
@@ -173,6 +180,19 @@ export function buildGunModel(THREE, id) {
     g.add(mkBox(THREE, 0.02, 0.025, 0.02, DARK, 0, 0.065, -0.27));
     g.add(mkBox(THREE, 0.02, 0.025, 0.02, DARK, 0, 0.065, 0.03));
     muzzleZ = -0.3;
+  } else if (id === "c4") {
+    // CS2 C4 Explosive pack (two plastic bricks, tape bands, keypad PCB, red LED, wires)
+    g.add(mkBox(THREE, 0.19, 0.08, 0.28, 0xb79f6c, 0, -0.02, -0.16));
+    g.add(mkBox(THREE, 0.2, 0.085, 0.04, 0x1b1d22, 0, -0.02, -0.08));
+    g.add(mkBox(THREE, 0.2, 0.085, 0.04, 0x1b1d22, 0, -0.02, -0.24));
+    g.add(mkBox(THREE, 0.13, 0.03, 0.16, 0x204d2c, 0, 0.035, -0.16)); // green PCB
+    g.add(mkBox(THREE, 0.09, 0.018, 0.05, 0x101812, 0, 0.052, -0.21)); // LCD screen
+    g.add(mkBox(THREE, 0.08, 0.015, 0.07, 0xd8dce2, 0, 0.05, -0.13)); // keypad
+    const led = mkBox(THREE, 0.028, 0.028, 0.028, 0xff2a1f, 0.05, 0.055, -0.22, { noOutline: true });
+    g.add(led); parts.led = led;
+    g.add(mkBox(THREE, 0.015, 0.015, 0.18, 0xd8333a, -0.07, 0.03, -0.16, { noOutline: true }));
+    g.add(mkBox(THREE, 0.015, 0.015, 0.16, 0xf2c230, 0.07, 0.03, -0.15, { noOutline: true }));
+    muzzleZ = -0.28;
   } else {
     // knife
     g.add(mkBox(THREE, 0.012, 0.07, 0.3, 0xe5ecf2, 0, 0.0, -0.22, { rx: 0 }));
@@ -213,7 +233,11 @@ export class ViewModel {
       const rArm = mkBox(THREE, 0.085, 0.085, 0.5, skinColor, 0.05, -0.16, 0.34, { rx: -0.35, ry: -0.12 });
       const rHand = mkBox(THREE, 0.075, 0.08, 0.1, skin, 0.0, -0.06, 0.07);
       holder.add(rArm, rHand);
-      if (id !== "knife" && id !== "deagle") {
+      if (id === "c4") {
+        const lArm = mkBox(THREE, 0.085, 0.085, 0.48, skinColor, -0.16, -0.18, 0.22, { rx: -0.28, ry: 0.28 });
+        const lHand = mkBox(THREE, 0.075, 0.08, 0.1, skin, -0.08, -0.06, -0.1);
+        holder.add(lArm, lHand);
+      } else if (id !== "knife" && id !== "deagle") {
         const lz = id === "awp" ? -0.4 : -0.36;
         const lArm = mkBox(THREE, 0.085, 0.085, 0.55, skinColor, -0.17, -0.2, lz + 0.35, { rx: -0.18, ry: 0.4 });
         const lHand = mkBox(THREE, 0.075, 0.08, 0.1, skin, -0.035, -0.05, lz);

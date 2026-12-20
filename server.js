@@ -1,10 +1,13 @@
 // ============================================================================
-//  server.js  -  DUST 1.6 ARENA multiplayer engine
-//  * 3 Game Modes on Dust 2:
-//      1) "bots" : FFA with easier AI bots (bots ONLY spawn in this mode)
-//      2) "tdm"  : Terrorists vs Counter-Terrorists (CS-style timer, first to 50,
-//                  live team picker, match end banner & auto-restart, no bots)
+//  server.js  -  COUNTER 10V / DUST CS2 ARENA multiplayer engine
+//  * 4 Game Modes on Dust 2:
+//      1) "bomb" : CS2 Bomb Defusal (MR12 First to 13, Halftime swap, Plant &
+//                  Defuse C4 on Site A / B, Dropped C4 pickup, Spectator mode)
+//      2) "tdm"  : Terrorists vs Counter-Terrorists Deathmatch (First to 50)
 //      3) "ffa"  : All For Themselves PvP (no bots)
+//      4) "bots" : Practice FFA with AI bots (bots ONLY spawn in this mode)
+//  * Mandatory nickname entry (no accounts/email required, up to 20+ friends)
+//  * WebRTC P2P Voice Chat signaling (Team Radio + All/Enemy Voice Chat)
 //  * 20Hz snapshots, server-authoritative hitscan & lag compensation
 //  * ELO ranking with atomic JSON persistence (data/leaderboard.json)
 // ============================================================================
@@ -22,14 +25,27 @@ const TICK_MS = 50;             // 20Hz
 const MIN_BOT_PLAYERS = 6;      // only used in "bots" mode
 const RESPAWN_MS = 2500;
 const PROTECT_MS = 2000;
+const MAX_ROOM_HUMANS = 24;     // easily handles 10-20 friend lobbies
 
+// TDM constants
 const TDM_MATCH_MS = 10 * 60 * 1000; // 10:00 match timer
 const TDM_SCORE_LIMIT = 50;          // first to 50 kills wins
 const TDM_INTERMISSION_MS = 6500;    // 6.5s victory screen before next match
 
-const MODES = ["bots", "tdm", "ffa"];
+// CS2 Bomb Defusal constants (MR12)
+const BOMB_ROUNDS_TO_WIN = 13;       // first to 13 rounds wins
+const BOMB_HALFTIME_ROUNDS = 12;     // side swap after 12 rounds
+const BOMB_FREEZE_MS = 4500;         // 4.5s round start freeze time
+const BOMB_ROUND_MS = 115 * 1000;    // 1:55 round clock
+const BOMB_C4_MS = 40 * 1000;        // 40s C4 detonation countdown
+const BOMB_PLANT_MS = 3200;          // 3.2s hold E to plant
+const BOMB_DEFUSE_MS = 5000;         // 5.0s hold E to defuse
+const BOMB_POST_ROUND_MS = 5000;     // 5.0s post-round banner
+const BOMB_INTERMISSION_MS = 8000;   // 8.0s match end celebration
+
+const MODES = ["bomb", "tdm", "ffa", "bots"];
 const BOT_NAMES = ["Sandstorm", "Rusty", "Nomad", "Scorpion", "Dune", "Mirage", "Tuco", "Cactus", "Bedouin", "Camel", "Oasis", "Pharaoh"];
-const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife"];
+const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4"];
 
 let MAPLIB = null;
 let W = null; // WEAPONS
@@ -104,15 +120,40 @@ const num = (v, d = 0) => (typeof v === "number" && isFinite(v) ? v : d);
 const round2 = (v) => Math.round(v * 100) / 100;
 const now = () => Date.now();
 
-function sanitizeName(n) {
-  n = String(n || "").replace(/[^\p{L}\p{N} _\-.]/gu, "").trim().slice(0, 16);
-  return n || "Player";
+function isTeamMode(m) {
+  return m === "bomb" || m === "tdm";
+}
+function validateMandatoryName(n) {
+  return String(n || "").replace(/[^\p{L}\p{N} _\-.]/gu, "").replace(/\s+/g, " ").trim().slice(0, 16);
+}
+function uniqueRoomName(room, base) {
+  const exists = (cand) => {
+    const low = cand.toLowerCase();
+    for (const q of room.players.values()) if (q.name.toLowerCase() === low) return true;
+    return false;
+  };
+  if (!exists(base)) return base;
+  for (let i = 2; i <= 99; i++) {
+    const sfx = "_" + i;
+    const cand = base.slice(0, 16 - sfx.length) + sfx;
+    if (!exists(cand)) return cand;
+  }
+  return base;
 }
 function sanitizeMode(m) {
-  return MODES.includes(m) ? m : "bots";
+  return MODES.includes(m) ? m : "bomb";
 }
 function sanitizeTeam(t) {
   return t === "CT" ? "CT" : "T";
+}
+function autoBalanceTeam(room, requested) {
+  if (requested === "CT" || requested === "T") return requested;
+  let ct = 0, tt = 0;
+  for (const p of room.players.values()) {
+    if (p.team === "CT") ct++;
+    else if (p.team === "T") tt++;
+  }
+  return ct <= tt ? "CT" : "T";
 }
 function rayAABB(ox, oy, oz, dx, dy, dz, min, max, maxT) {
   let t0 = 0, t1 = maxT;
@@ -131,10 +172,28 @@ function rayAABB(ox, oy, oz, dx, dy, dz, min, max, maxT) {
 }
 
 // ----------------------------------------------------------------------------
-//  Room & Game State (3 isolated rooms: bots, tdm, ffa)
+//  Room & Game State (4 isolated rooms: bomb, tdm, ffa, bots)
 // ----------------------------------------------------------------------------
 let nextId = 1;
 const sockToPlayer = new Map();
+
+function freshBombState() {
+  return {
+    round: 1,
+    phase: "waiting",       // "waiting" | "freeze" | "live" | "planted" | "round_end" | "match_end"
+    endsAt: 0,
+    bothTeamsActive: false, // true when round started with >=1 CT and >=1 T
+    carrierId: 0,
+    carrierTurn: 0,
+    dropped: null,          // { x, y, z, dropBy, dropAt }
+    planted: null,          // { x, y, z, site, planterId, planterName, plantedAt, explodesAt }
+    planting: null,         // { id, name, site, x, z, startedAt, endsAt }
+    defusing: null,         // { id, name, startedAt, endsAt }
+    roundWinner: "",
+    roundReason: "",
+    halftimeSwapped: false,
+  };
+}
 
 function makeRoom(mode) {
   return {
@@ -142,21 +201,39 @@ function makeRoom(mode) {
     key: "room:" + mode,
     players: new Map(), // id -> player
     teamScore: { T: 0, CT: 0 },
-    matchPhase: "live", // "live" | "ended" (used in tdm)
-    matchEndsAt: 0,     // timestamp when current live match or intermission ends
-    matchWinner: "",    // "CT" | "T" | "DRAW"
+    matchPhase: "live", // used in tdm
+    matchEndsAt: 0,
+    matchWinner: "",
     matchMvp: "",
     lastTdmSync: 0,
+    bomb: mode === "bomb" ? freshBombState() : null,
+    lastBombSync: 0,
     rosterDirty: true,
     lastRoster: 0,
   };
 }
 const rooms = {
-  bots: makeRoom("bots"),
+  bomb: makeRoom("bomb"),
   tdm: makeRoom("tdm"),
   ffa: makeRoom("ffa"),
+  bots: makeRoom("bots"),
 };
 
+function roomHumanCount(room) { let n = 0; for (const p of room.players.values()) if (!p.bot && p.sock) n++; return n; }
+function roomBotCount(room) { let n = 0; for (const p of room.players.values()) if (p.bot) n++; return n; }
+
+function teamCounts(room) {
+  let ctTotal = 0, tTotal = 0, ctAlive = 0, tAlive = 0;
+  for (const p of room.players.values()) {
+    if (p.team === "CT") { ctTotal++; if (p.alive) ctAlive++; }
+    else if (p.team === "T") { tTotal++; if (p.alive) tAlive++; }
+  }
+  return { ctTotal, tTotal, ctAlive, tAlive };
+}
+
+// ----------------------------------------------------------------------------
+//  TDM Mode Helpers
+// ----------------------------------------------------------------------------
 function tdmPayload(room) {
   const t = now();
   const remMs = room.matchEndsAt ? Math.max(0, room.matchEndsAt - t) : TDM_MATCH_MS;
@@ -199,7 +276,6 @@ function endTdmMatch(room, reason) {
   else if (room.teamScore.T > room.teamScore.CT) room.matchWinner = "T";
   else room.matchWinner = "DRAW";
 
-  // Pick MVP (most kills in room)
   let mvp = null;
   for (const p of room.players.values()) {
     if (!mvp || p.kills > mvp.kills || (p.kills === mvp.kills && p.deaths < mvp.deaths)) mvp = p;
@@ -213,6 +289,196 @@ function endTdmMatch(room, reason) {
   io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: `${msg} (${room.teamScore.CT} - ${room.teamScore.T}) ${reason}`, sys: 1 });
 }
 
+// ----------------------------------------------------------------------------
+//  CS2 Bomb Defusal Mode Engine
+// ----------------------------------------------------------------------------
+function bombPayload(room) {
+  const b = room.bomb;
+  const t = now();
+  const remMs = b.endsAt ? Math.max(0, b.endsAt - t) : BOMB_ROUND_MS;
+  const tc = teamCounts(room);
+  return {
+    round: b.round,
+    phase: b.phase,
+    score: { CT: room.teamScore.CT, T: room.teamScore.T },
+    limit: BOMB_ROUNDS_TO_WIN,
+    remMs,
+    ctAlive: tc.ctAlive,
+    tAlive: tc.tAlive,
+    ctTotal: tc.ctTotal,
+    tTotal: tc.tTotal,
+    bothTeamsActive: b.bothTeamsActive,
+    carrierId: b.carrierId,
+    dropped: b.dropped ? { x: b.dropped.x, y: b.dropped.y, z: b.dropped.z } : null,
+    planted: b.planted ? { x: b.planted.x, y: b.planted.y, z: b.planted.z, site: b.planted.site, by: b.planted.planterName } : null,
+    planting: b.planting ? { id: b.planting.id, n: b.planting.name, site: b.planting.site, p: clamp((t - b.planting.startedAt) / BOMB_PLANT_MS, 0, 1) } : null,
+    defusing: b.defusing ? { id: b.defusing.id, n: b.defusing.name, p: clamp((t - b.defusing.startedAt) / BOMB_DEFUSE_MS, 0, 1) } : null,
+    roundWinner: b.roundWinner,
+    roundReason: b.roundReason,
+    matchWinner: room.matchWinner,
+    mvp: room.matchMvp,
+  };
+}
+
+function broadcastBomb(room) {
+  if (!io || room.mode !== "bomb") return;
+  room.lastBombSync = now();
+  io.to(room.key).emit("bomb", bombPayload(room));
+}
+
+function assignBombCarrier(room) {
+  const b = room.bomb;
+  for (const p of room.players.values()) p.hasBomb = false;
+  const aliveTs = [...room.players.values()].filter((p) => p.team === "T" && p.alive);
+  if (!aliveTs.length) {
+    b.carrierId = 0;
+    return;
+  }
+  const chosen = aliveTs[b.carrierTurn % aliveTs.length];
+  b.carrierTurn++;
+  b.carrierId = chosen.id;
+  chosen.hasBomb = true;
+}
+
+function startBombRound(room, announceText) {
+  const b = room.bomb;
+  if (roomHumanCount(room) === 0) {
+    room.teamScore = { CT: 0, T: 0 };
+    Object.assign(b, freshBombState());
+    return;
+  }
+  const t = now();
+  const tc = teamCounts(room);
+  b.phase = "freeze";
+  b.endsAt = t + BOMB_FREEZE_MS;
+  b.bothTeamsActive = tc.ctTotal > 0 && tc.tTotal > 0;
+  b.carrierId = 0;
+  b.dropped = null;
+  b.planted = null;
+  b.planting = null;
+  b.defusing = null;
+  b.roundWinner = "";
+  b.roundReason = "";
+
+  // Spawn all players cleanly across their team spawn slots without overlap
+  let ctIdx = 0, tIdx = 0;
+  for (const p of room.players.values()) {
+    p.respawnAt = 0;
+    p.hasBomb = false;
+    if (p.wep === "c4") p.wep = p.team === "CT" ? "m4a1" : "ak47";
+    const slotIdx = p.team === "CT" ? ctIdx++ : tIdx++;
+    spawnPlayer(p, slotIdx);
+  }
+  assignBombCarrier(room);
+  room.rosterDirty = true;
+  broadcastBomb(room);
+  if (io) {
+    io.to(room.key).emit("ros", roster(room));
+    io.to(room.key).emit("bomb:event", { type: "round_freeze", round: b.round, carrierId: b.carrierId });
+    if (announceText) {
+      io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: announceText, sys: 1 });
+    }
+  }
+}
+
+function resetBombMatch(room, announceText) {
+  room.teamScore = { CT: 0, T: 0 };
+  room.matchWinner = "";
+  room.matchMvp = "";
+  const turn = room.bomb ? room.bomb.carrierTurn : 0;
+  room.bomb = freshBombState();
+  room.bomb.carrierTurn = turn;
+  for (const p of room.players.values()) {
+    p.kills = 0; p.deaths = 0; p.hsKills = 0; p.streak = 0;
+  }
+  startBombRound(room, announceText || `CS2 Bomb Defusal LIVE! First to ${BOMB_ROUNDS_TO_WIN} rounds wins.`);
+}
+
+function dropBombFromPlayer(p, intentional) {
+  const room = p.room;
+  if (!room || room.mode !== "bomb") return;
+  const b = room.bomb;
+  if (b.carrierId !== p.id) return;
+  p.hasBomb = false;
+  if (b.planting && b.planting.id === p.id) b.planting = null;
+  if (p.wep === "c4") {
+    p.wep = "ak47";
+    if (p.sock && p.alive) p.sock.emit("forceWep", { w: "ak47" });
+  }
+  b.carrierId = 0;
+  if (b.phase === "freeze" || b.phase === "live") {
+    const gy = round2(MAPLIB.groundAt(p.x, p.z, p.y));
+    b.dropped = { x: round2(p.x), y: gy, z: round2(p.z), dropBy: intentional ? p.id : 0, dropAt: now() };
+    if (io) io.to(room.key).emit("bomb:event", { type: "dropped", by: p.name, x: b.dropped.x, y: b.dropped.y, z: b.dropped.z });
+  }
+  broadcastBomb(room);
+}
+
+function endBombRound(room, winner, reason) {
+  const b = room.bomb;
+  if (!b || b.phase === "round_end" || b.phase === "match_end" || b.phase === "waiting") return;
+  const t = now();
+  b.planting = null;
+  b.defusing = null;
+  b.roundWinner = winner;
+  b.roundReason = reason;
+  if (winner === "CT" || winner === "T") {
+    room.teamScore[winner]++;
+  }
+
+  let mvp = null;
+  for (const p of room.players.values()) {
+    if (!mvp || p.kills > mvp.kills || (p.kills === mvp.kills && p.deaths < mvp.deaths)) mvp = p;
+  }
+  room.matchMvp = mvp ? `${mvp.name} (${mvp.kills}K / ${mvp.deaths}D)` : "";
+
+  if (room.teamScore.CT >= BOMB_ROUNDS_TO_WIN || room.teamScore.T >= BOMB_ROUNDS_TO_WIN) {
+    b.phase = "match_end";
+    b.endsAt = t + BOMB_INTERMISSION_MS;
+    room.matchWinner = room.teamScore.CT > room.teamScore.T ? "CT" : "T";
+    const winTxt = room.matchWinner === "CT" ? "COUNTER-TERRORISTS WIN THE MATCH!" : "TERRORISTS WIN THE MATCH!";
+    if (io) io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: `${winTxt} (${room.teamScore.CT} - ${room.teamScore.T})`, sys: 1 });
+  } else {
+    b.phase = "round_end";
+    b.endsAt = t + BOMB_POST_ROUND_MS;
+    const winTxt = winner === "CT" ? "Counter-Terrorists win the round" : "Terrorists win the round";
+    if (io) io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: `[Round ${b.round}] ${winTxt} — ${reason}`, sys: 1 });
+  }
+  if (io) io.to(room.key).emit("bomb:event", { type: "round_end", winner, reason, score: { ...room.teamScore } });
+  broadcastBomb(room);
+}
+
+function checkBombElimination(room) {
+  if (!room || room.mode !== "bomb") return;
+  const b = room.bomb;
+  if (b.phase !== "live" && b.phase !== "planted" && b.phase !== "freeze") return;
+  const tc = teamCounts(room);
+  // Only end on elimination when both teams are populated in the match
+  if (!b.bothTeamsActive && !(tc.ctTotal > 0 && tc.tTotal > 0)) {
+    // If solo team was practicing and every player on that solo team died (e.g. fall damage / C4 blast), respawn round!
+    if (tc.ctAlive + tc.tAlive === 0 && (tc.ctTotal + tc.tTotal) > 0 && b.phase !== "planted") {
+      endBombRound(room, tc.tTotal > 0 ? "CT" : "T", "Round reset");
+    }
+    return;
+  }
+  if (b.phase === "planted") {
+    // When bomb is planted, killing all Ts does NOT end the round (CTs must still defuse!).
+    // Killing all CTs wins immediately for Terrorists!
+    if (tc.ctTotal > 0 && tc.ctAlive === 0) {
+      endBombRound(room, "T", "Counter-Terrorists eliminated!");
+    }
+  } else {
+    if (tc.ctTotal > 0 && tc.ctAlive === 0) {
+      endBombRound(room, "T", "Counter-Terrorists eliminated!");
+    } else if (tc.tTotal > 0 && tc.tAlive === 0) {
+      endBombRound(room, "CT", "Terrorists eliminated!");
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+//  Player Creation & Spawning
+// ----------------------------------------------------------------------------
 function eyeOf(p) { return p.crouch ? 1.1 : 1.7; }
 
 function freshAmmo() {
@@ -222,15 +488,18 @@ function freshAmmo() {
 }
 
 function makePlayer(room, { name, skin, bot, sock, team }) {
-  const cleanTeam = room.mode === "tdm" ? sanitizeTeam(team) : "";
+  const cleanTeam = isTeamMode(room.mode) ? sanitizeTeam(team) : "";
+  const defaultWep = cleanTeam === "CT" ? "m4a1" : "ak47";
   const p = {
     id: nextId++, room, mode: room.mode, team: cleanTeam,
     name, skin: clamp(skin | 0, 0, 5), bot: !!bot, sock: sock || null,
-    x: 0, y: 0, z: 0, yaw: 0, pitch: 0, crouch: false, wep: "ak47",
+    x: 0, y: 0, z: 0, yaw: 0, pitch: 0, crouch: false, wep: defaultWep,
     hp: 100, armor: 100, alive: false, kills: 0, deaths: 0, hsKills: 0, streak: 0, best: 0,
     elo: 1000, ping: 0, protUntil: 0, respawnAt: 0, ammo: freshAmmo(),
     reloadEnd: 0, reloadWep: null, nextFire: 0, hist: [], lastState: now(), budget: 3, lastCorr: 0, lastChat: 0,
     stat: null, ai: null, vx: 0, vy: 0, vz: 0, onGround: true, h: 1.8, lastShotAt: 0,
+    hasBomb: false, spawnPos: { x: 0, y: 0, z: 0 },
+    voiceReady: false, voiceCh: "",
   };
   if (!bot) { p.stat = statFor(name); p.elo = p.stat.elo; }
   room.players.set(p.id, p);
@@ -238,21 +507,37 @@ function makePlayer(room, { name, skin, bot, sock, team }) {
 }
 
 function isSameTeam(a, b) {
-  return !!(a && b && a.mode === "tdm" && a.team && a.team === b.team);
+  return !!(a && b && isTeamMode(a.mode) && a.team && a.team === b.team);
 }
 
-function pickSpawn(room, self) {
+function pickSpawn(room, self, slotIndex) {
+  if (room.mode === "bomb" && self.team && MAPLIB.MAP.teamSpawns && MAPLIB.MAP.teamSpawns[self.team]) {
+    const tPool = MAPLIB.MAP.teamSpawns[self.team];
+    if (typeof slotIndex === "number") return tPool[slotIndex % tPool.length];
+    // Pick least crowded team spawn
+    let best = tPool[0], bestD = -1;
+    for (const s of tPool) {
+      let minD = Infinity;
+      for (const q of room.players.values()) {
+        if (!q.alive || q === self) continue;
+        minD = Math.min(minD, Math.hypot(q.x - s.x, q.z - s.z));
+      }
+      if (minD > bestD) { bestD = minD; best = s; }
+    }
+    return best;
+  }
+
   const spawns = MAPLIB.MAP.spawns;
   let pool = spawns;
   if (room.mode === "tdm" && self.team) {
-    // T spawns on South side (z > 0), CT spawns on North side (z <= 0)
-    const side = spawns.filter((s) => (self.team === "T" ? s.z > 0 : s.z <= 0));
+    const side = (MAPLIB.MAP.teamSpawns && MAPLIB.MAP.teamSpawns[self.team]) ||
+      spawns.filter((s) => (self.team === "T" ? s.z > 0 : s.z <= 0));
     if (side.length >= 3) pool = side;
   }
   const enemies = [];
   for (const q of room.players.values()) {
     if (!q.alive || q === self) continue;
-    if (room.mode === "tdm" && isSameTeam(self, q)) continue;
+    if (isTeamMode(room.mode) && isSameTeam(self, q)) continue;
     enemies.push(q);
   }
   const scored = pool.map((s) => {
@@ -265,28 +550,29 @@ function pickSpawn(room, self) {
   return top[Math.floor(Math.random() * top.length)].s;
 }
 
-function spawnPlayer(p) {
+function spawnPlayer(p, slotIndex) {
   const room = p.room;
-  const s = pickSpawn(room, p);
-  p.x = s.x; p.y = s.y; p.z = s.z; p.vx = p.vy = p.vz = 0; p.onGround = true; p.crouch = false; p.h = 1.8;
-  p.yaw = Math.atan2(s.x, s.z);
+  const s = pickSpawn(room, p, slotIndex);
+  p.x = s.x; p.y = s.y; p.z = s.z;
+  p.spawnPos = { x: s.x, y: s.y, z: s.z };
+  p.vx = p.vy = p.vz = 0; p.onGround = true; p.crouch = false; p.h = 1.8;
+  // Face toward map center / objectives (T faces North 0, CT faces South PI)
+  p.yaw = room.mode === "bomb" ? (p.team === "CT" ? Math.PI : 0) : Math.atan2(s.x, s.z);
   p.pitch = 0;
   p.hp = 100; p.armor = 100; p.alive = true;
-  p.protUntil = now() + PROTECT_MS;
+  p.protUntil = room.mode === "bomb" ? 0 : now() + PROTECT_MS;
   p.ammo = freshAmmo();
   p.reloadEnd = 0; p.reloadWep = null;
   p.nextFire = now() + 300;
   p.hist = [];
-  p.budget = 3; p.lastState = now();
+  p.budget = 3.5; p.lastState = now();
+  if (p.wep === "c4" && !p.hasBomb) p.wep = p.team === "CT" ? "m4a1" : "ak47";
   if (p.bot) { p.wep = botPickWeapon(p, 20); initBotAI(p); }
-  io.to(room.key).emit("spawn", { id: p.id, x: round2(p.x), y: round2(p.y), z: round2(p.z), yaw: round2(p.yaw) });
+  if (io) io.to(room.key).emit("spawn", { id: p.id, x: round2(p.x), y: round2(p.y), z: round2(p.z), yaw: round2(p.yaw) });
   if (p.sock) {
-    p.sock.emit("you", { x: p.x, y: p.y, z: p.z, yaw: p.yaw, hp: p.hp, armor: p.armor, ammo: p.ammo, wep: p.wep, team: p.team });
+    p.sock.emit("you", { x: p.x, y: p.y, z: p.z, yaw: p.yaw, hp: p.hp, armor: p.armor, ammo: p.ammo, wep: p.wep, team: p.team, alive: true });
   }
 }
-
-function roomHumanCount(room) { let n = 0; for (const p of room.players.values()) if (!p.bot && p.sock) n++; return n; }
-function roomBotCount(room) { let n = 0; for (const p of room.players.values()) if (p.bot) n++; return n; }
 
 // Bots ONLY exist inside the "bots" room!
 function balanceBots() {
@@ -299,7 +585,7 @@ function balanceBots() {
     for (const p of room.players.values()) if (p.bot && (!p.alive || !victim)) { victim = p; if (!p.alive) break; }
     if (!victim) break;
     room.players.delete(victim.id);
-    io.to(room.key).emit("leave", { id: victim.id });
+    if (io) io.to(room.key).emit("leave", { id: victim.id });
     have--;
   }
   while (have < want) {
@@ -337,7 +623,17 @@ function posAt(p, t) {
 // ----------------------------------------------------------------------------
 //  Combat
 // ----------------------------------------------------------------------------
+function canFightInRoom(room) {
+  if (room.mode === "tdm") return room.matchPhase !== "ended";
+  if (room.mode === "bomb") {
+    const ph = room.bomb.phase;
+    return ph === "live" || ph === "planted" || ph === "round_end";
+  }
+  return true;
+}
+
 function applyDamage(victim, attacker, dmg, hs, weaponId, dist) {
+  if (!victim.alive) return 0;
   const wdef = W[weaponId];
   if (!hs && victim.armor > 0 && wdef) {
     const absorbed = Math.min(victim.armor * 2, dmg * (1 - wdef.armorPen));
@@ -356,10 +652,20 @@ function applyDamage(victim, attacker, dmg, hs, weaponId, dist) {
 function killPlayer(victim, killer, weaponId, hs, dist) {
   if (!victim.alive) return;
   const room = victim.room;
+
+  // If bomb carrier or defuser dies in Bomb mode, drop C4 / stop defuse
+  if (room.mode === "bomb") {
+    if (room.bomb.carrierId === victim.id) dropBombFromPlayer(victim, false);
+    if (room.bomb.planting && room.bomb.planting.id === victim.id) { room.bomb.planting = null; broadcastBomb(room); }
+    if (room.bomb.defusing && room.bomb.defusing.id === victim.id) { room.bomb.defusing = null; broadcastBomb(room); }
+  }
+
   victim.alive = false; victim.hp = 0;
   victim.deaths++; victim.streak = 0;
-  victim.respawnAt = now() + RESPAWN_MS;
+  victim.respawnAt = room.mode === "bomb" ? 0 : now() + RESPAWN_MS;
   victim.reloadEnd = 0;
+
+  const isC4Blast = weaponId === "c4";
   const self = !killer || killer === victim;
   let eloDelta = 0, vDelta = 0;
 
@@ -381,7 +687,7 @@ function killPlayer(victim, killer, weaponId, hs, dist) {
       killer.elo = st.elo; eloDelta = gain;
     }
   }
-  if (!victim.bot) {
+  if (!victim.bot && !isC4Blast) {
     const st = victim.stat;
     const before = st.elo;
     st.elo = Math.max(0, st.elo - 12); st.deaths++;
@@ -395,12 +701,15 @@ function killPlayer(victim, killer, weaponId, hs, dist) {
     kn: self ? "" : killer.name, vn: victim.name,
     kt: self ? "" : killer.team, vt: victim.team,
     w: weaponId, hs: !!hs, d: Math.round(dist || 0), ks: self ? 0 : killer.streak,
-    ts: room.mode === "tdm" ? { ...room.teamScore } : null,
+    ts: isTeamMode(room.mode) ? { ...room.teamScore } : null,
   });
   if (victim.sock) {
     victim.sock.emit("dead", {
       k: self ? 0 : killer.id, kn: self ? "" : killer.name, w: weaponId, d: Math.round(dist || 0), hs: !!hs,
-      kx: self ? victim.x : killer.x, kz: self ? victim.z : killer.z, ms: RESPAWN_MS, elo: victim.elo, delta: vDelta,
+      kx: self ? victim.x : killer.x, kz: self ? victim.z : killer.z,
+      ms: room.mode === "bomb" ? 0 : RESPAWN_MS,
+      spectate: room.mode === "bomb",
+      elo: victim.elo, delta: vDelta,
     });
   }
   if (!self && killer.sock) killer.sock.emit("elo", { elo: killer.elo, delta: eloDelta });
@@ -410,6 +719,9 @@ function killPlayer(victim, killer, weaponId, hs, dist) {
     if (room.teamScore.CT >= TDM_SCORE_LIMIT || room.teamScore.T >= TDM_SCORE_LIMIT) {
       endTdmMatch(room, "Score limit reached.");
     }
+  } else if (room.mode === "bomb") {
+    checkBombElimination(room);
+    broadcastBomb(room);
   }
 }
 
@@ -428,7 +740,7 @@ function fireBullet(shooter, dir, weaponId) {
   let hit = null;
   for (const v of room.players.values()) {
     if (v === shooter || !v.alive || v.protUntil > t) continue;
-    if (isSameTeam(shooter, v)) continue; // No friendly fire in TDM
+    if (isSameTeam(shooter, v)) continue; // No friendly fire in team modes
     const pos = rewind ? posAt(v, t - rewind) : { x: v.x, y: v.y, z: v.z, c: v.crouch };
     const h = pos.c ? 1.2 : 1.8;
     const headMin = [pos.x - 0.28, pos.y + h - 0.46, pos.z - 0.28], headMax = [pos.x + 0.28, pos.y + h + 0.04, pos.z + 0.28];
@@ -462,10 +774,13 @@ function fireBullet(shooter, dir, weaponId) {
 
 function tryShoot(p, dir) {
   const t = now();
-  if (!p.alive) return false;
-  if (p.mode === "tdm" && p.room.matchPhase === "ended") return false;
+  if (!p.alive || !canFightInRoom(p.room)) return false;
+  if (p.mode === "bomb" && p.room.bomb.defusing && p.room.bomb.defusing.id === p.id) {
+    p.room.bomb.defusing = null;
+    broadcastBomb(p.room);
+  }
   const wdef = W[p.wep];
-  if (!wdef || wdef.melee) return false;
+  if (!wdef || wdef.melee || wdef.utility) return false;
   if (t < p.nextFire - 40) return false;
   if (p.reloadEnd && p.reloadEnd > t) return false;
   const am = p.ammo[p.wep];
@@ -484,7 +799,7 @@ function startReload(p) {
   const t = now();
   if (!p.alive) return;
   const wdef = W[p.wep];
-  if (!wdef || wdef.melee) return;
+  if (!wdef || wdef.melee || wdef.utility) return;
   const am = p.ammo[p.wep];
   if (p.reloadEnd > t || am.mag >= wdef.mag || am.res <= 0) return;
   p.reloadEnd = t + wdef.reload * 1000; p.reloadWep = p.wep;
@@ -503,8 +818,7 @@ function finishReload(p) {
 
 function doMelee(p, kind) {
   const t = now();
-  if (!p.alive || p.wep !== "knife") return;
-  if (p.mode === "tdm" && p.room.matchPhase === "ended") return;
+  if (!p.alive || p.wep !== "knife" || !canFightInRoom(p.room)) return;
   const room = p.room;
   const wd = W.knife;
   const interval = kind === "stab" ? wd.stabInterval : wd.interval;
@@ -547,8 +861,8 @@ function initBotAI(b) {
   const r = Math.random();
   b.ai = {
     pref: r < 0.38 ? "ak47" : r < 0.74 ? "m4a1" : r < 0.80 ? "awp" : "deagle",
-    skill: rnd(1.45, 2.25),            // looser aim (higher = easier)
-    react: rnd(0.55, 0.95),            // slower reaction (550-950ms)
+    skill: rnd(1.45, 2.25),
+    react: rnd(0.55, 0.95),
     target: null, reactT: 0, seenT: 0, lastSeen: null, senseT: rnd(0, 0.25),
     strafeDir: Math.random() < 0.5 ? -1 : 1, strafeT: rnd(0.6, 1.6),
     burst: 0, burstPause: 0, aimHead: false,
@@ -739,7 +1053,157 @@ function botShoot(b, target, dist) {
 }
 
 // ----------------------------------------------------------------------------
-//  Main tick (updates all 3 rooms independently)
+//  CS2 Bomb Tick Step
+// ----------------------------------------------------------------------------
+function stepBombRoom(room, t) {
+  const b = room.bomb;
+  const hasHumans = roomHumanCount(room) > 0;
+  if (!hasHumans) {
+    if (b.phase !== "waiting") {
+      room.teamScore = { CT: 0, T: 0 };
+      room.matchWinner = "";
+      room.matchMvp = "";
+      room.bomb = freshBombState();
+    }
+    return false;
+  }
+
+  if (b.phase === "waiting") {
+    startBombRound(room, "Round 1 starting!");
+  } else if (b.phase === "freeze" && t >= b.endsAt) {
+    b.phase = "live";
+    b.endsAt = t + BOMB_ROUND_MS;
+    io.to(room.key).emit("bomb:event", { type: "round_live", round: b.round });
+    broadcastBomb(room);
+  } else if (b.phase === "live") {
+    // Dropped C4 auto-pickup by alive Terrorists
+    if (b.dropped) {
+      for (const p of room.players.values()) {
+        if (!p.alive || p.team !== "T") continue;
+        if (b.dropped.dropBy === p.id && t - b.dropped.dropAt < 1300) continue;
+        if (Math.hypot(p.x - b.dropped.x, p.z - b.dropped.z) <= 1.9 && Math.abs(p.y - b.dropped.y) <= 1.8) {
+          b.carrierId = p.id;
+          p.hasBomb = true;
+          b.dropped = null;
+          io.to(room.key).emit("bomb:event", { type: "pickup", id: p.id, n: p.name });
+          broadcastBomb(room);
+          break;
+        }
+      }
+    }
+    // Planting progress validation & completion
+    if (b.planting) {
+      const planter = room.players.get(b.planting.id);
+      const curSite = planter ? MAPLIB.bombsiteAt(planter.x, planter.z) : "";
+      const moved = planter ? Math.hypot(planter.x - b.planting.x, planter.z - b.planting.z) : 99;
+      if (!planter || !planter.alive || planter.team !== "T" || b.carrierId !== planter.id || curSite !== b.planting.site || moved > 1.35) {
+        b.planting = null;
+        broadcastBomb(room);
+      } else if (t >= b.planting.endsAt) {
+        // BOMB PLANTED!
+        const site = b.planting.site;
+        planter.hasBomb = false;
+        if (planter.wep === "c4") {
+          planter.wep = "ak47";
+          if (planter.sock) planter.sock.emit("forceWep", { w: "ak47" });
+        }
+        b.carrierId = 0;
+        b.planting = null;
+        const gy = round2(MAPLIB.groundAt(planter.x, planter.z, planter.y));
+        b.planted = {
+          x: round2(planter.x), y: gy, z: round2(planter.z),
+          site, planterId: planter.id, planterName: planter.name,
+          plantedAt: t, explodesAt: t + BOMB_C4_MS,
+        };
+        b.phase = "planted";
+        b.endsAt = t + BOMB_C4_MS;
+        if (planter.stat) {
+          planter.stat.elo += 15;
+          planter.elo = planter.stat.elo;
+          scheduleSave();
+          if (planter.sock) planter.sock.emit("elo", { elo: planter.elo, delta: 15 });
+        }
+        io.to(room.key).emit("bomb:event", { type: "planted", site, by: planter.name, x: b.planted.x, y: b.planted.y, z: b.planted.z });
+        io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: `THE BOMB HAS BEEN PLANTED AT SITE ${site} by ${planter.name}! (40s)`, sys: 1 });
+        broadcastBomb(room);
+      }
+    }
+    // Round clock expired before plant -> Counter-Terrorists win!
+    if (b.phase === "live" && t >= b.endsAt) {
+      endBombRound(room, "CT", "Time expired — Bomb sites defended!");
+    }
+  } else if (b.phase === "planted" && b.planted) {
+    // Defusing progress validation & completion
+    if (b.defusing) {
+      const def = room.players.get(b.defusing.id);
+      const dist = def ? Math.hypot(def.x - b.planted.x, def.z - b.planted.z) : 99;
+      const dy = def ? Math.abs(def.y - b.planted.y) : 99;
+      if (!def || !def.alive || def.team !== "CT" || dist > 3.2 || dy > 2.2) {
+        b.defusing = null;
+        broadcastBomb(room);
+      } else if (t >= b.defusing.endsAt) {
+        // BOMB DEFUSED!
+        const defName = def.name;
+        const site = b.planted.site;
+        const px = b.planted.x, py = b.planted.y, pz = b.planted.z;
+        b.defusing = null;
+        if (def.stat) {
+          def.stat.elo += 25;
+          def.elo = def.stat.elo;
+          scheduleSave();
+          if (def.sock) def.sock.emit("elo", { elo: def.elo, delta: 25 });
+        }
+        io.to(room.key).emit("bomb:event", { type: "defused", site, by: defName, x: px, y: py, z: pz });
+        endBombRound(room, "CT", `Bomb defused by ${defName}!`);
+      }
+    }
+    // C4 Detonation!
+    if (b.phase === "planted" && t >= b.endsAt) {
+      const px = b.planted.x, py = b.planted.y, pz = b.planted.z, site = b.planted.site;
+      b.defusing = null;
+      io.to(room.key).emit("bomb:event", { type: "exploded", site, x: px, y: py, z: pz });
+      // End round FIRST as T victory, then apply lethal blast damage around the bombsite
+      endBombRound(room, "T", `Site ${site} destroyed — Target bombed!`);
+      for (const v of room.players.values()) {
+        if (!v.alive) continue;
+        const d = Math.hypot(v.x - px, v.y - py, v.z - pz);
+        if (d < 42) {
+          const blastDmg = Math.max(15, Math.round(280 * (1 - d / 42)));
+          applyDamage(v, null, blastDmg, true, "c4", d);
+        }
+      }
+    }
+  } else if (b.phase === "round_end" && t >= b.endsAt) {
+    // Check CS2 MR12 Halftime team swap at 12 rounds
+    if (room.teamScore.CT + room.teamScore.T === BOMB_HALFTIME_ROUNDS && !b.halftimeSwapped) {
+      b.halftimeSwapped = true;
+      const tmp = room.teamScore.CT;
+      room.teamScore.CT = room.teamScore.T;
+      room.teamScore.T = tmp;
+      for (const p of room.players.values()) {
+        p.team = p.team === "CT" ? "T" : "CT";
+        p.wep = p.team === "CT" ? "m4a1" : "ak47";
+      }
+      b.round++;
+      startBombRound(room, "HALFTIME! Teams have swapped sides!");
+    } else {
+      b.round++;
+      startBombRound(room);
+    }
+  } else if (b.phase === "match_end" && t >= b.endsAt) {
+    resetBombMatch(room, "New CS2 Bomb Defusal match started!");
+  }
+
+  // Periodic sync (faster while planting/defusing so progress bars stay smooth)
+  const syncInterval = (b.planting || b.defusing) ? 200 : 1000;
+  if (t - room.lastBombSync >= syncInterval) {
+    broadcastBomb(room);
+  }
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+//  Main tick (updates all 4 rooms independently)
 // ----------------------------------------------------------------------------
 function tick() {
   const t = now();
@@ -750,8 +1214,9 @@ function tick() {
     const hasHumans = roomHumanCount(room) > 0;
     if (!hasHumans && room.players.size === 0) continue;
 
-    // TDM match timer & intermission management
-    if (mode === "tdm") {
+    if (mode === "bomb") {
+      if (!stepBombRoom(room, t)) continue;
+    } else if (mode === "tdm") {
       if (!hasHumans) {
         if (room.matchEndsAt !== 0 || room.teamScore.CT || room.teamScore.T) {
           room.teamScore = { T: 0, CT: 0 };
@@ -777,7 +1242,10 @@ function tick() {
     for (const p of room.players.values()) {
       if (p.reloadEnd && p.reloadEnd <= t) finishReload(p);
       if (!p.alive) {
-        if (p.respawnAt && t >= p.respawnAt && (p.bot || p.sock)) { p.respawnAt = 0; spawnPlayer(p); }
+        if (mode !== "bomb" && p.respawnAt && t >= p.respawnAt && (p.bot || p.sock)) {
+          p.respawnAt = 0;
+          spawnPlayer(p);
+        }
         continue;
       }
       if (p.bot && hasHumans) {
@@ -790,8 +1258,8 @@ function tick() {
 
     const list = [];
     for (const p of room.players.values()) {
-      const flags = (p.alive ? 1 : 0) | (p.crouch ? 2 : 0) | (p.protUntil > t ? 4 : 0) | (p.reloadEnd > t ? 8 : 0);
-      list.push([p.id, round2(p.x), round2(p.y), round2(p.z), round2(p.yaw), round2(p.pitch), flags, WEAPON_ORDER.indexOf(p.wep), Math.max(0, Math.round(p.hp))]);
+      const flags = (p.alive ? 1 : 0) | (p.crouch ? 2 : 0) | (p.protUntil > t ? 4 : 0) | (p.reloadEnd > t ? 8 : 0) | (p.hasBomb ? 16 : 0);
+      list.push([p.id, round2(p.x), round2(p.y), round2(p.z), round2(p.yaw), round2(p.pitch), flags, Math.max(0, WEAPON_ORDER.indexOf(p.wep)), Math.max(0, Math.round(p.hp))]);
     }
     io.to(room.key).emit("snap", { t, p: list });
 
@@ -809,35 +1277,38 @@ function roster(room) {
       id: p.id, n: p.name, s: p.skin, t: p.team,
       k: p.kills, d: p.deaths, hs: p.hsKills, elo: p.elo,
       ping: p.bot ? 0 : p.ping, b: p.bot ? 1 : 0, st: p.streak,
+      a: p.alive ? 1 : 0, c4: p.hasBomb ? 1 : 0, vc: p.voiceCh || "",
     });
   }
   return out;
 }
 
-function tdmTeamList() {
+function teamRoomList(room) {
   const CT = [], T = [];
-  for (const p of rooms.tdm.players.values()) {
+  for (const p of room.players.values()) {
     const item = { id: p.id, n: p.name, elo: p.elo, k: p.kills, d: p.deaths };
     if (p.team === "CT") CT.push(item);
     else T.push(item);
   }
   CT.sort((a, b) => b.k - a.k || a.d - b.d);
   T.sort((a, b) => b.k - a.k || a.d - b.d);
-  return { CT, T, ...tdmPayload(rooms.tdm) };
+  return { CT, T };
 }
 
 function lobbyInfo() {
-  const botsH = roomHumanCount(rooms.bots);
-  const botsB = roomBotCount(rooms.bots);
+  const bombH = roomHumanCount(rooms.bomb);
   const tdmH = roomHumanCount(rooms.tdm);
   const ffaH = roomHumanCount(rooms.ffa);
+  const botsH = roomHumanCount(rooms.bots);
+  const botsB = roomBotCount(rooms.bots);
   return {
-    humans: botsH + tdmH + ffaH,
+    humans: bombH + tdmH + ffaH + botsH,
     bots: botsB,
     modes: {
-      bots: { humans: botsH, bots: botsB },
-      tdm: { humans: tdmH, ...tdmTeamList() },
+      bomb: { humans: bombH, ...teamRoomList(rooms.bomb), ...bombPayload(rooms.bomb) },
+      tdm: { humans: tdmH, ...teamRoomList(rooms.tdm), ...tdmPayload(rooms.tdm) },
       ffa: { humans: ffaH },
+      bots: { humans: botsH, bots: botsB },
     },
     top: topBoard(15),
   };
@@ -855,56 +1326,213 @@ function onConnection(sock) {
   sock.on("join", (data, cb) => {
     if (p) return;
     data = data || {};
-    const name = sanitizeName(data.name);
+    const cleanBase = validateMandatoryName(data.name);
+    if (cleanBase.length < 2) {
+      if (typeof cb === "function") cb({ err: "Please enter your nickname (2-16 characters)!" });
+      return;
+    }
     const mode = sanitizeMode(data.mode);
     const room = rooms[mode];
-    const team = mode === "tdm" ? sanitizeTeam(data.team) : "";
+    if (roomHumanCount(room) >= MAX_ROOM_HUMANS) {
+      if (typeof cb === "function") cb({ err: "Room is full (max " + MAX_ROOM_HUMANS + " players)!" });
+      return;
+    }
+    const name = uniqueRoomName(room, cleanBase);
+    const team = isTeamMode(mode) ? autoBalanceTeam(room, data.team) : "";
     const wasEmpty = roomHumanCount(room) === 0;
+
     p = makePlayer(room, { name, skin: num(data.skin, 0), bot: false, sock, team });
     sockToPlayer.set(sock.id, p);
     sock.join(room.key);
-    if (mode === "bots") balanceBots();
-    if (mode === "tdm" && (wasEmpty || !room.matchEndsAt)) {
-      room.matchPhase = "live";
-      room.matchEndsAt = now() + TDM_MATCH_MS;
-      room.matchWinner = "";
-      room.matchMvp = "";
+
+    if (mode === "bots") {
+      balanceBots();
+      spawnPlayer(p);
+    } else if (mode === "tdm") {
+      if (wasEmpty || !room.matchEndsAt) {
+        room.matchPhase = "live";
+        room.matchEndsAt = now() + TDM_MATCH_MS;
+        room.matchWinner = "";
+        room.matchMvp = "";
+      }
+      spawnPlayer(p);
+    } else if (mode === "bomb") {
+      const b = room.bomb;
+      const tc = teamCounts(room);
+      if (wasEmpty || b.phase === "waiting") {
+        startBombRound(room, "Round 1 starting!");
+      } else if (!b.bothTeamsActive && tc.ctTotal > 0 && tc.tTotal > 0) {
+        // Second side just got its first player — launch real 0-0 match!
+        resetBombMatch(room, "Both teams ready! Match LIVE — Round 1!");
+      } else if (b.phase === "freeze") {
+        spawnPlayer(p);
+        if (p.team === "T" && !b.carrierId && !b.dropped && !b.planted) {
+          b.carrierId = p.id;
+          p.hasBomb = true;
+        }
+        broadcastBomb(room);
+      } else {
+        // Round is already live/planted: join as spectator until next round starts
+        const sp = pickSpawn(room, p);
+        p.x = sp.x; p.y = sp.y; p.z = sp.z;
+        p.alive = false; p.hp = 0; p.respawnAt = 0;
+        broadcastBomb(room);
+      }
+    } else {
+      spawnPlayer(p);
     }
-    spawnPlayer(p);
+
     if (typeof cb === "function") {
       cb({
-        id: p.id, mode, team: p.team, t: now(),
+        id: p.id, name: p.name, mode, team: p.team, t: now(),
         roster: roster(room),
         tdm: mode === "tdm" ? tdmPayload(room) : null,
-        you: { x: p.x, y: p.y, z: p.z, yaw: p.yaw, ammo: p.ammo, wep: p.wep, team: p.team },
+        bomb: mode === "bomb" ? bombPayload(room) : null,
+        you: { x: p.x, y: p.y, z: p.z, yaw: p.yaw, hp: p.hp, armor: p.armor, ammo: p.ammo, wep: p.wep, team: p.team, alive: p.alive },
       });
     }
-    const tag = team ? ` [${team}]` : "";
-    io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: name + tag + " joined the match", sys: 1 });
+    const tag = p.team ? ` [${p.team}]` : "";
+    const specNote = (mode === "bomb" && !p.alive) ? " (spectating current round)" : "";
+    io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: p.name + tag + " joined the match" + specNote, sys: 1 });
     room.rosterDirty = true;
   });
 
   sock.on("switchTeam", (d, cb) => {
-    if (!p || p.mode !== "tdm" || !d) return;
+    if (!p || !isTeamMode(p.mode) || !d) return;
     const nt = sanitizeTeam(d.team);
     if (nt === p.team) {
       if (typeof cb === "function") cb({ ok: true, team: p.team });
       return;
     }
+    const room = p.room;
+    if (room.mode === "bomb") {
+      if (room.bomb.carrierId === p.id) dropBombFromPlayer(p, false);
+      if (room.bomb.planting && room.bomb.planting.id === p.id) room.bomb.planting = null;
+      if (room.bomb.defusing && room.bomb.defusing.id === p.id) room.bomb.defusing = null;
+    }
     p.team = nt;
     p.streak = 0;
-    spawnPlayer(p);
-    p.room.rosterDirty = true;
-    io.to(p.room.key).emit("chat", { id: 0, n: "SERVER", m: p.name + " switched to " + (nt === "CT" ? "Counter-Terrorists" : "Terrorists"), sys: 1 });
-    io.to(p.room.key).emit("ros", roster(p.room));
+    p.wep = nt === "CT" ? "m4a1" : "ak47";
+
+    if (room.mode === "bomb") {
+      const b = room.bomb;
+      const tc = teamCounts(room);
+      if (!b.bothTeamsActive && tc.ctTotal > 0 && tc.tTotal > 0) {
+        resetBombMatch(room, "Both teams ready! Match LIVE — Round 1!");
+      } else if (b.phase === "freeze") {
+        spawnPlayer(p);
+        if (!b.carrierId && !b.dropped && !b.planted) assignBombCarrier(room);
+        broadcastBomb(room);
+      } else {
+        p.alive = false; p.hp = 0; p.respawnAt = 0;
+        if (p.sock) p.sock.emit("dead", { k: 0, kn: "", w: "fall", d: 0, hs: false, kx: p.x, kz: p.z, ms: 0, spectate: true, elo: p.elo, delta: 0 });
+        checkBombElimination(room);
+        broadcastBomb(room);
+      }
+    } else {
+      spawnPlayer(p);
+    }
+
+    room.rosterDirty = true;
+    io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: p.name + " switched to " + (nt === "CT" ? "Counter-Terrorists" : "Terrorists"), sys: 1 });
+    io.to(room.key).emit("ros", roster(room));
     if (typeof cb === "function") cb({ ok: true, team: p.team });
   });
 
+  // ---- CS2 Bomb Actions (Plant / Defuse / Drop) ----------------------------
+  sock.on("bomb:plant", (d) => {
+    if (!p || !p.alive || p.mode !== "bomb" || p.team !== "T") return;
+    const room = p.room, b = room.bomb;
+    const act = d && d.act === "stop" ? "stop" : "start";
+    if (act === "stop") {
+      if (b.planting && b.planting.id === p.id) { b.planting = null; broadcastBomb(room); }
+      return;
+    }
+    if (b.phase !== "live" || b.carrierId !== p.id || b.planted) return;
+    const site = MAPLIB.bombsiteAt(p.x, p.z);
+    if (!site) return;
+    if (b.planting && b.planting.id === p.id) return;
+    const t = now();
+    b.planting = { id: p.id, name: p.name, site, x: p.x, z: p.z, startedAt: t, endsAt: t + BOMB_PLANT_MS };
+    io.to(room.key).emit("bomb:event", { type: "plant_start", id: p.id, site, x: round2(p.x), y: round2(p.y), z: round2(p.z) });
+    broadcastBomb(room);
+  });
+
+  sock.on("bomb:defuse", (d) => {
+    if (!p || !p.alive || p.mode !== "bomb" || p.team !== "CT") return;
+    const room = p.room, b = room.bomb;
+    const act = d && d.act === "stop" ? "stop" : "start";
+    if (act === "stop") {
+      if (b.defusing && b.defusing.id === p.id) { b.defusing = null; broadcastBomb(room); }
+      return;
+    }
+    if (b.phase !== "planted" || !b.planted) return;
+    if (b.defusing && b.defusing.id !== p.id) return; // another CT is already defusing
+    if (Math.hypot(p.x - b.planted.x, p.z - b.planted.z) > 3.1 || Math.abs(p.y - b.planted.y) > 2.1) return;
+    if (b.defusing && b.defusing.id === p.id) return;
+    const t = now();
+    b.defusing = { id: p.id, name: p.name, startedAt: t, endsAt: t + BOMB_DEFUSE_MS };
+    io.to(room.key).emit("bomb:event", { type: "defuse_start", id: p.id, site: b.planted.site, x: b.planted.x, y: b.planted.y, z: b.planted.z });
+    broadcastBomb(room);
+  });
+
+  sock.on("bomb:drop", () => {
+    if (!p || !p.alive || p.mode !== "bomb") return;
+    dropBombFromPlayer(p, true);
+  });
+
+  // ---- WebRTC Voice Chat Signaling (Team & All/Enemy Voice!) ----------------
+  sock.on("voice:join", (cb) => {
+    if (!p) return;
+    p.voiceReady = true;
+    const peers = [];
+    for (const q of p.room.players.values()) {
+      if (q.id !== p.id && !q.bot && q.sock && q.voiceReady) {
+        peers.push({ id: q.id, n: q.name, t: q.team });
+      }
+    }
+    sock.to(p.room.key).emit("voice:peer", { id: p.id, n: p.name, t: p.team, join: true });
+    if (typeof cb === "function") cb({ peers });
+  });
+
+  sock.on("voice:signal", (d) => {
+    if (!p || !d || !d.to) return;
+    const target = p.room.players.get(d.to);
+    if (!target || target.bot || !target.sock) return;
+    target.sock.emit("voice:signal", {
+      from: p.id,
+      sdp: d.sdp || null,
+      ice: d.ice || null,
+    });
+  });
+
+  sock.on("voice:talk", (d) => {
+    if (!p) return;
+    const on = !!(d && d.on);
+    let ch = d && d.ch === "team" ? "team" : "all";
+    if (!isTeamMode(p.mode)) ch = "all";
+    const next = on ? ch : "";
+    if (p.voiceCh === next) return;
+    p.voiceCh = next;
+    io.to(p.room.key).emit("voice:talk", { id: p.id, n: p.name, t: p.team, ch: p.voiceCh });
+  });
+
+  // ---- Movement & Combat ----------------------------------------------------
   sock.on("state", (s) => {
     if (!p || !p.alive || !s) return;
     const t = now();
     const dt = clamp((t - p.lastState) / 1000, 0.005, 0.3);
     p.lastState = t;
+
+    // Freeze time lock in Bomb mode: allow looking & crouching, lock position at spawn
+    if (p.mode === "bomb" && p.room.bomb.phase === "freeze") {
+      p.x = p.spawnPos.x; p.y = p.spawnPos.y; p.z = p.spawnPos.z;
+      p.yaw = num(s.yaw, p.yaw); p.pitch = clamp(num(s.pitch, p.pitch), -1.5, 1.5);
+      p.crouch = !!s.c;
+      recordHist(p, t);
+      return;
+    }
+
     p.budget = Math.min(p.budget + dt * 11.5, 3.5);
     let nx = clamp(num(s.x, p.x), -69, 69), nz = clamp(num(s.z, p.z), -69, 69), ny = clamp(num(s.y, p.y), -2, 40);
     const dist = Math.hypot(nx - p.x, nz - p.z);
@@ -932,11 +1560,12 @@ function onConnection(sock) {
   sock.on("reload", () => { if (p) startReload(p); });
   sock.on("switch", (d) => {
     if (!p || !p.alive || !d || !W[d.w] || d.w === p.wep) return;
+    if (d.w === "c4" && !p.hasBomb) return;
     p.wep = d.w; p.reloadEnd = 0;
     p.nextFire = Math.max(p.nextFire, now() + 250);
   });
   sock.on("fall", (d) => {
-    if (!p || !p.alive || !d) return;
+    if (!p || !p.alive || !d || !canFightInRoom(p.room)) return;
     const sp = clamp(num(d.speed), 0, 60);
     if (sp <= 13.5) return;
     const dmg = Math.round(clamp((sp - 13.5) * 7, 0, 95));
@@ -946,24 +1575,47 @@ function onConnection(sock) {
   sock.on("chat", (d) => {
     if (!p || !d) return;
     const t = now();
-    if (t - p.lastChat < 600) return;
+    if (t - p.lastChat < 500) return;
     p.lastChat = t;
     const m = String(d.m || "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 120);
     if (!m) return;
-    io.to(p.room.key).emit("chat", { id: p.id, n: p.name, s: p.skin, t: p.team, m });
+    const teamOnly = !!(d.team && isTeamMode(p.mode) && p.team);
+    if (teamOnly) {
+      for (const q of p.room.players.values()) {
+        if (q.sock && q.team === p.team) q.sock.emit("chat", { id: p.id, n: p.name, s: p.skin, t: p.team, m, tc: 1 });
+      }
+    } else {
+      io.to(p.room.key).emit("chat", { id: p.id, n: p.name, s: p.skin, t: p.team, m });
+    }
   });
 
   sock.on("disconnect", () => {
     if (!p) return;
     const room = p.room;
+    if (room.mode === "bomb") {
+      if (room.bomb.carrierId === p.id) dropBombFromPlayer(p, false);
+      if (room.bomb.planting && room.bomb.planting.id === p.id) room.bomb.planting = null;
+      if (room.bomb.defusing && room.bomb.defusing.id === p.id) room.bomb.defusing = null;
+    }
+    if (p.voiceReady) {
+      io.to(room.key).emit("voice:peer", { id: p.id, join: false });
+    }
     room.players.delete(p.id);
     sockToPlayer.delete(sock.id);
     io.to(room.key).emit("leave", { id: p.id });
     io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: p.name + " left the match", sys: 1 });
     room.rosterDirty = true;
     const wasBots = room.mode === "bots";
+    const wasBomb = room.mode === "bomb";
     p = null;
     if (wasBots) balanceBots();
+    if (wasBomb) {
+      if (room.bomb && !room.bomb.carrierId && !room.bomb.dropped && !room.bomb.planted && (room.bomb.phase === "freeze" || room.bomb.phase === "live")) {
+        assignBombCarrier(room);
+      }
+      checkBombElimination(room);
+      broadcastBomb(room);
+    }
   });
 }
 
@@ -1027,6 +1679,6 @@ if (require.main === module) {
   });
   const port = parseInt(process.env.PORT || "3000", 10);
   attach(server).then(() => {
-    server.listen(port, "0.0.0.0", () => console.log("DUST 1.6 ARENA running on port " + port));
+    server.listen(port, "0.0.0.0", () => console.log("COUNTER 10V - CS2 ARENA running on port " + port));
   });
 }

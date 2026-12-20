@@ -377,15 +377,37 @@ function groundSpawn(c, r) {
   return { x, z, y: groundAt(x, z, 0.9) + 0.02 };
 }
 
+const T_TEAM_CELLS = [
+  [5.2, 25.4], [6.6, 24.6], [9.8, 25.6], [10.6, 24.4], [13.6, 25.2],
+  [14.8, 24.4], [15.2, 26.0], [18.0, 25.4], [7.0, 26.2], [12.0, 26.0],
+];
+const CT_TEAM_CELLS = [
+  [8.6, 2.8], [10.8, 1.8], [11.8, 2.6], [12.4, 1.5], [11.2, 3.8],
+  [13.2, 3.6], [14.4, 2.6], [14.4, 3.8], [8.8, 4.2], [12.2, 4.3],
+];
+
 const SPAWN_CELLS = [
-  [5, 25], [9, 25.6], [14, 25], [17.5, 24.4], [11, 23.6],           // T spawn
-  [10, 2.5], [12, 1.4], [13, 3.6], [9, 3.8],                         // CT hall
+  ...T_TEAM_CELLS.slice(0, 5),                                        // T spawn
+  ...CT_TEAM_CELLS.slice(0, 4),                                       // CT hall
   [22, 2], [24.5, 4.8], [21, 5.8], [25.8, 1.4],                      // A site
   [4.6, 2.6], [3, 5.2], [5.8, 5.8],                                  // B site
   [15, 8], [17.6, 10.4], [13, 6.5],                                  // top mid
   [4.6, 9.5], [4.6, 14], [7.2, 12],                                  // tunnels
   [23, 12], [23, 19], [14, 17], [14, 21], [4, 19.5], [19, 18.6],     // long / mid / mouth
 ];
+
+export const BOMBSITES = {
+  A: { id: "A", name: "SITE A", x0: 35, x1: 58, z0: -61, z1: -40, x: 46.5, z: -50.5, y: PLAT_H },
+  B: { id: "B", name: "SITE B", x0: -59, x1: -36, z0: -63, z1: -39, x: -46.5, z: -51.0, y: 0 },
+};
+
+export function bombsiteAt(x, z) {
+  for (const k of ["A", "B"]) {
+    const s = BOMBSITES[k];
+    if (x >= s.x0 && x <= s.x1 && z >= s.z0 && z <= s.z1) return k;
+  }
+  return "";
+}
 
 const WP_CELLS = [
   // B site & tunnels
@@ -413,6 +435,10 @@ const WP_CELLS = [
 ];
 
 const spawns = SPAWN_CELLS.map(([c, r]) => groundSpawn(c, r));
+const teamSpawns = {
+  T: T_TEAM_CELLS.map(([c, r]) => groundSpawn(c, r)),
+  CT: CT_TEAM_CELLS.map(([c, r]) => groundSpawn(c, r)),
+};
 const waypoints = WP_CELLS.map(([c, r], i) => ({ id: i, ...groundSpawn(c, r) }));
 
 function walkable(a, b) {
@@ -466,7 +492,7 @@ export function nearestWaypoint(x, y, z) {
 export function nextWaypointToward(from, to) { return from === to ? to : nextHop[from][to]; }
 export function waypointReachable(from, to) { return from === to || nextHop[from][to] >= 0; }
 
-export const MAP = { boxes, ramps, decor, graffiti, spawns, waypoints, edges: adj, size: HALF * 2 };
+export const MAP = { boxes, ramps, decor, graffiti, spawns, teamSpawns, bombsites: BOMBSITES, waypoints, edges: adj, size: HALF * 2 };
 
 // ----------------------------------------------------------------------------
 //  Radar base layer (2D canvas) - 1 world unit = ppu pixels
@@ -491,6 +517,25 @@ export function drawRadarBase(ctx, ppu) {
   for (const b of boxes) {
     if (b.tex !== "crate") continue;
     ctx.fillRect((b.x0 + HALF) * ppu, (b.z0 + HALF) * ppu, (b.x1 - b.x0) * ppu, (b.z1 - b.z0) * ppu);
+  }
+  // Bombsite A & B zones on radar
+  for (const k of ["A", "B"]) {
+    const s = BOMBSITES[k];
+    const rx = (s.x0 + HALF) * ppu, rz = (s.z0 + HALF) * ppu;
+    const rw = (s.x1 - s.x0) * ppu, rh = (s.z1 - s.z0) * ppu;
+    ctx.fillStyle = "rgba(255, 68, 48, 0.22)";
+    ctx.fillRect(rx, rz, rw, rh);
+    ctx.strokeStyle = "rgba(255, 196, 60, 0.85)";
+    ctx.lineWidth = Math.max(1.5, ppu * 0.6);
+    ctx.strokeRect(rx, rz, rw, rh);
+    ctx.font = `900 ${Math.round(ppu * 7.5)}px 'Arial Black', Impact, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#ffd23a";
+    ctx.strokeStyle = "#000";
+    ctx.lineWidth = Math.max(2, ppu * 0.9);
+    ctx.strokeText(k, rx + rw / 2, rz + rh / 2);
+    ctx.fillText(k, rx + rw / 2, rz + rh / 2);
   }
 }
 
@@ -600,6 +645,36 @@ export function buildMapScene(THREE, tex, scene) {
     else if (gr.face === "N") { m.position.set(x0 + CELL / 2, 3.3, z0 - off); m.rotation.y = Math.PI; }
     else { m.position.set(x0 + CELL / 2, 3.3, z0 + CELL + off); }
     group.add(m);
+  }
+
+  // CS2-style Bombsite A & B painted ground border markings
+  const sitePaintMat = new THREE.MeshBasicMaterial({ color: 0xffb830, transparent: true, opacity: 0.72, depthWrite: false });
+  const siteRedMat = new THREE.MeshBasicMaterial({ color: 0xff3b2f, transparent: true, opacity: 0.55, depthWrite: false });
+  for (const k of ["A", "B"]) {
+    const s = BOMBSITES[k];
+    const y = s.y + 0.035;
+    const bw = 0.24;
+    const w = s.x1 - s.x0, d = s.z1 - s.z0;
+    const nEdge = new THREE.Mesh(new THREE.PlaneGeometry(w, bw), sitePaintMat);
+    nEdge.rotation.x = -Math.PI / 2; nEdge.position.set((s.x0 + s.x1) / 2, y, s.z0); group.add(nEdge);
+    const sEdge = new THREE.Mesh(new THREE.PlaneGeometry(w, bw), sitePaintMat);
+    sEdge.rotation.x = -Math.PI / 2; sEdge.position.set((s.x0 + s.x1) / 2, y, s.z1); group.add(sEdge);
+    const wEdge = new THREE.Mesh(new THREE.PlaneGeometry(bw, d), sitePaintMat);
+    wEdge.rotation.x = -Math.PI / 2; wEdge.position.set(s.x0, y, (s.z0 + s.z1) / 2); group.add(wEdge);
+    const eEdge = new THREE.Mesh(new THREE.PlaneGeometry(bw, d), sitePaintMat);
+    eEdge.rotation.x = -Math.PI / 2; eEdge.position.set(s.x1, y, (s.z0 + s.z1) / 2); group.add(eEdge);
+    // central target X cross on plant spot
+    const cxSpot = k === "A" ? 44.5 : -45.5;
+    const czSpot = k === "A" ? -49.5 : -48.5;
+    const gy = groundAt(cxSpot, czSpot, s.y + 0.5) + 0.04;
+    for (const rot of [Math.PI / 4, -Math.PI / 4]) {
+      const xBar = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 0.36), siteRedMat);
+      xBar.rotation.order = "YXZ";
+      xBar.rotation.x = -Math.PI / 2;
+      xBar.rotation.y = rot;
+      xBar.position.set(cxSpot, gy, czSpot);
+      group.add(xBar);
+    }
   }
 
   scene.add(group);

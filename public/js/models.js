@@ -41,6 +41,17 @@ export function createPlayerModel(THREE, skinIdx, name, isBot, team = "") {
   body.add(mkBox(THREE, 0.14, 0.14, 0.06, 0x2a2a2a, 0.14, 1.12, -0.2));
   body.add(mkBox(THREE, 0.62, 0.08, 0.36, 0x1e1e22, 0, 0.84, 0));
   body.add(mkBox(THREE, 0.34, 0.4, 0.14, skin.dark, 0, 1.2, 0.26)); // backpack
+  // C4 pack strapped to back when player is bomb carrier
+  const c4Back = new THREE.Group();
+  c4Back.position.set(0, 1.22, 0.36);
+  c4Back.add(mkBox(THREE, 0.22, 0.28, 0.09, 0xb79f6c, 0, 0, 0));
+  c4Back.add(mkBox(THREE, 0.23, 0.04, 0.1, 0x1b1d22, 0, 0.07, 0));
+  c4Back.add(mkBox(THREE, 0.23, 0.04, 0.1, 0x1b1d22, 0, -0.07, 0));
+  c4Back.add(mkBox(THREE, 0.12, 0.14, 0.03, 0x204d2c, 0, 0.02, 0.05));
+  const c4BackLed = mkBox(THREE, 0.035, 0.035, 0.035, 0xff2a1f, 0.04, 0.06, 0.06, { noOutline: true });
+  c4Back.add(c4BackLed);
+  c4Back.visible = false;
+  body.add(c4Back);
 
   // head + gear
   const head = new THREE.Group();
@@ -117,17 +128,41 @@ export function createPlayerModel(THREE, skinIdx, name, isBot, team = "") {
   }
   drawTag(100);
 
+  // floating voice speaker sprite (visible when talking in voice chat)
+  const vcv = document.createElement("canvas"); vcv.width = 128; vcv.height = 48;
+  const vctx = vcv.getContext("2d");
+  const voiceTex = new THREE.CanvasTexture(vcv); voiceTex.colorSpace = THREE.SRGBColorSpace;
+  const voiceSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: voiceTex, transparent: true, depthTest: false, depthWrite: false }));
+  voiceSprite.scale.set(0.95, 0.36, 1); voiceSprite.position.y = 2.74; voiceSprite.renderOrder = 22; voiceSprite.visible = false;
+  root.add(voiceSprite);
+  let curVoice = "";
+  function drawVoice(ch) {
+    curVoice = ch;
+    if (!ch) { voiceSprite.visible = false; return; }
+    vctx.clearRect(0, 0, 128, 48);
+    const bg = ch === "all" ? "rgba(210, 48, 36, 0.9)" : "rgba(38, 138, 255, 0.9)";
+    vctx.fillStyle = bg;
+    vctx.strokeStyle = "#000"; vctx.lineWidth = 4;
+    vctx.beginPath(); vctx.roundRect(6, 6, 116, 36, 10); vctx.fill(); vctx.stroke();
+    vctx.font = "bold 20px 'Courier New', monospace"; vctx.textAlign = "center"; vctx.fillStyle = "#fff";
+    vctx.fillText(ch === "all" ? "ALL MIC" : "TEAM MIC", 64, 31);
+    voiceTex.needsUpdate = true;
+    voiceSprite.visible = true;
+  }
+
   const st = { phase: 0, crouch: 0, fall: 0, curGun: null, pulse: 0 };
   const tmpV = new THREE.Vector3();
 
   const api = {
-    root, tag, name, team,
+    root, tag, voiceSprite, name, team,
     setWeapon(id) {
+      if (!guns[id]) id = "ak47";
       if (st.curGun === id) return;
       if (st.curGun) guns[st.curGun].group.visible = false;
       guns[id].group.visible = true; st.curGun = id;
     },
     setHp(hp) { if (hp !== lastHp) drawTag(hp); },
+    setVoice(ch) { if (ch !== curVoice) drawVoice(ch || ""); },
     update(dt, o) {
       st.phase += dt * Math.min(o.speed, 9) * 1.5;
       const k = Math.min(1, o.speed / 5);
@@ -148,6 +183,9 @@ export function createPlayerModel(THREE, skinIdx, name, isBot, team = "") {
       rig.position.y = e * 0.22;
       rig.position.z = e * 0.3;
       st.pulse += dt * 6;
+      c4Back.visible = !!o.hasBomb && o.alive && st.curGun !== "c4";
+      if (c4Back.visible) c4BackLed.visible = Math.sin(st.pulse * 1.5) > 0;
+      if (!o.alive && curVoice) drawVoice("");
       shield.visible = !!o.prot && o.alive;
       if (shield.visible) { shield.material.opacity = 0.22 + Math.sin(st.pulse) * 0.08; shield.rotation.y += dt; }
     },
@@ -160,6 +198,7 @@ export function createPlayerModel(THREE, skinIdx, name, isBot, team = "") {
     dispose() {
       root.traverse((c) => { if (c.geometry) c.geometry.dispose(); });
       tagTex.dispose();
+      voiceTex.dispose();
     },
   };
   api.setWeapon("ak47");

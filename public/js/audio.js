@@ -211,6 +211,60 @@ export class AudioEngine {
     this._tone(o, { type: "square", f0: 600, f1: 300, dur: 0.03, vol: 0.3 });
   }
 
+  // ---- CS2 Bomb & Voice Radio SFX ---------------------------------------------------
+  bombBeep(vol = 0.6, pan = 0, urgent = 0) {
+    if (!this.ctx || vol < 0.01) return;
+    const o = this._out(vol, pan, 0.08);
+    const f = 2780 + urgent * 420;
+    this._tone(o, { type: "sine", f0: f, f1: f, dur: 0.075, vol: 0.85, attack: 0.003 });
+    this._tone(o, { type: "square", f0: f * 0.5, f1: f * 0.5, dur: 0.05, vol: 0.18, attack: 0.003 });
+  }
+  bombKeypad(step = 0, vol = 0.45, pan = 0) {
+    if (!this.ctx || vol < 0.01) return;
+    const freqs = [1209, 1336, 1477, 1336, 1477, 1336, 1633];
+    const f = freqs[step % freqs.length];
+    const o = this._out(vol, pan);
+    this._tone(o, { type: "sine", f0: f, f1: f, dur: 0.06, vol: 0.65 });
+    this._tone(o, { type: "triangle", f0: 770, f1: 770, dur: 0.06, vol: 0.35 });
+  }
+  bombPlanted() {
+    if (!this.ctx) return;
+    const o = this._out(0.75, 0, 0.25);
+    [440, 415, 392, 349].forEach((f, i) => {
+      this._tone(o, { type: "sawtooth", f0: f, f1: f * 0.98, dur: 0.24, vol: 0.45, delay: i * 0.16, attack: 0.01 });
+    });
+    this._tone(o, { type: "sine", f0: 2780, f1: 2780, dur: 0.12, vol: 0.7, delay: 0.02 });
+    this._tone(o, { type: "sine", f0: 2780, f1: 2780, dur: 0.12, vol: 0.7, delay: 0.22 });
+  }
+  defuseSound(vol = 0.55, pan = 0) {
+    if (!this.ctx || vol < 0.01) return;
+    const o = this._out(vol, pan);
+    this._tone(o, { type: "square", f0: 1900, f1: 2400, dur: 0.06, vol: 0.5 });
+    this._tone(o, { type: "sine", f0: 2400, f1: 1800, dur: 0.09, vol: 0.45, delay: 0.07 });
+    this._noise(o, { dur: 0.05, vol: 0.5, ftype: "highpass", f0: 3200 });
+  }
+  bombDefused() {
+    if (!this.ctx) return;
+    const o = this._out(0.7, 0, 0.2);
+    [523, 659, 784, 1047].forEach((f, i) => {
+      this._tone(o, { type: "triangle", f0: f, f1: f, dur: 0.34, vol: 0.6, delay: i * 0.1, attack: 0.01 });
+      this._tone(o, { type: "sine", f0: f * 1.5, f1: f * 1.5, dur: 0.24, vol: 0.22, delay: i * 0.1, attack: 0.01 });
+    });
+  }
+  bombExplode(vol = 1.0, pan = 0) {
+    if (!this.ctx) return;
+    const o = this._out(Math.max(0.35, vol), pan, 0.65);
+    this._tone(o, { type: "sine", f0: 95, f1: 18, dur: 1.4, vol: 1.4, attack: 0.004 });
+    this._tone(o, { type: "sawtooth", f0: 180, f1: 28, dur: 0.75, vol: 0.7, attack: 0.004 });
+    this._noise(o, { dur: 1.35, vol: 1.2, ftype: "lowpass", f0: 1400, f1: 120, q: 0.8 });
+    this._noise(o, { dur: 0.45, vol: 0.9, ftype: "bandpass", f0: 2400, f1: 500, q: 0.7 });
+  }
+  ptt(on) {
+    if (!this.ctx) return;
+    const o = this._out(0.22, 0);
+    this._tone(o, { type: "sine", f0: on ? 1250 : 950, f1: on ? 1650 : 720, dur: 0.045, vol: 0.5 });
+  }
+
   // distance based volume + stereo pan for a world sound
   spatial(listener, yaw, sx, sy, sz, ref = 14) {
     const dx = sx - listener.x, dy = sy - listener.y, dz = sz - listener.z;

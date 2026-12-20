@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DUST 1.6 ARENA - Multiplayer FPS</title>
+<title>COUNTER 10V - CS2 Dust Arena (Bomb Mode + Voice Chat)</title>
 <link rel="stylesheet" href="/style.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23f2a21f'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23111' stroke-width='3'/%3E%3Cpath d='M16 2v8M16 22v8M2 16h8M22 16h8' stroke='%23111' stroke-width='3'/%3E%3C/svg%3E">
 <script type="importmap">
@@ -18,35 +18,41 @@
   <div class="lobby-grid">
     <section class="panel left">
       <div class="logo">
-        <div class="logo-top">DUST <span>1.6</span></div>
-        <div class="logo-bot">ARENA</div>
-        <div class="logo-sub">3 Game Modes &bull; Dust 2 Desert &bull; Live Multiplayer</div>
+        <div class="logo-top">COUNTER <span>10V</span></div>
+        <div class="logo-bot">CS2 ARENA</div>
+        <div class="logo-sub">No Account Needed &bull; Just Enter Name &bull; 10&ndash;20 Friends &bull; Voice Chat</div>
       </div>
 
-      <label class="lbl" for="nick">NICKNAME</label>
-      <input id="nick" type="text" maxlength="16" placeholder="Enter your name" autocomplete="off" spellcheck="false">
+      <label class="lbl" for="nick">NICKNAME <span class="req">* MANDATORY</span></label>
+      <input id="nick" type="text" maxlength="16" placeholder="Type your name to enter (2-16 chars)..." required autocomplete="off" spellcheck="false">
+      <div id="nickErr" class="nick-err hidden">Nickname is mandatory! Enter at least 2 characters to join.</div>
 
       <div class="lbl">GAME MODE</div>
-      <div id="modePicker" class="mode-grid">
-        <button type="button" class="mode-btn sel" data-mode="bots">
-          <span class="m-title">WITH BOTS</span>
-          <span class="m-sub" id="modeBotsCnt">Easy AI Practice</span>
+      <div id="modePicker" class="mode-grid four">
+        <button type="button" class="mode-btn sel" data-mode="bomb">
+          <span class="m-badge">CS2</span>
+          <span class="m-title">BOMB DEFUSAL</span>
+          <span class="m-sub" id="modeBombCnt">0 online &bull; Plant &amp; Defuse A/B</span>
         </button>
         <button type="button" class="mode-btn" data-mode="tdm">
           <span class="m-title">TERROR vs CT</span>
-          <span class="m-sub" id="modeTdmCnt">0 online &bull; No bots</span>
+          <span class="m-sub" id="modeTdmCnt">0 online &bull; Team Deathmatch</span>
         </button>
         <button type="button" class="mode-btn" data-mode="ffa">
           <span class="m-title">ALL FOR THEMSELVES</span>
-          <span class="m-sub" id="modeFfaCnt">0 online &bull; PvP only</span>
+          <span class="m-sub" id="modeFfaCnt">0 online &bull; Free-For-All PvP</span>
+        </button>
+        <button type="button" class="mode-btn" data-mode="bots">
+          <span class="m-title">WITH BOTS</span>
+          <span class="m-sub" id="modeBotsCnt">Solo Warmup &bull; AI Bots</span>
         </button>
       </div>
 
-      <!-- CS2-style live Team Picker (visible only in Terror vs CT mode) -->
-      <div id="teamPicker" class="team-picker hidden">
+      <!-- CS2-style live Team Picker (visible in Bomb Defusal & Terror vs CT modes) -->
+      <div id="teamPicker" class="team-picker">
         <div class="tp-head">
           <span>CHOOSE YOUR SIDE</span>
-          <span id="lobbyTdmScore" class="tp-score">CT 0 - 0 T &bull; 10:00</span>
+          <span id="lobbyTdmScore" class="tp-score">CT 0 - 0 T &bull; ROUND 1</span>
         </div>
         <div class="tp-cols">
           <button type="button" id="teamBtnCT" class="tp-card ct sel">
@@ -64,6 +70,11 @@
         <div class="skin-col">
           <div class="lbl" id="skinLbl">OUTFIT: <b id="skinName"></b></div>
           <div id="skins" class="skins"></div>
+          <div class="voice-hint-card">
+            <div class="vh-title">&#127908; GOLOSOVOY CHAT (VOICE)</div>
+            <div class="vh-line">Hold <b>V</b> &rarr; Talk to <b>ALL (Friends + Enemies!)</b></div>
+            <div class="vh-line">Hold <b>T</b> &rarr; Talk to <b>Your Team Only</b> &bull; <b>K</b> Open Mic &bull; <b>N</b> Mute</div>
+          </div>
         </div>
         <canvas id="skinPreview" width="220" height="280"></canvas>
       </div>
@@ -75,20 +86,20 @@
       </div>
 
       <div class="keys">
-        <div><b>WASD</b> move</div><div><b>MOUSE</b> aim</div><div><b>SPACE</b> jump</div><div><b>SHIFT</b> walk</div>
-        <div><b>C / CTRL</b> crouch</div><div><b>L-CLICK</b> shoot</div><div><b>R-CLICK</b> scope / stab</div><div><b>R</b> reload</div>
-        <div><b>1-5 / WHEEL</b> weapons</div><div><b>M</b> switch team</div><div><b>TAB</b> scoreboard</div><div><b>Y / ENTER</b> chat</div>
+        <div><b>WASD</b> move</div><div><b>MOUSE</b> aim / shoot</div><div><b>SPACE</b> jump</div><div><b>C / CTRL</b> crouch</div>
+        <div><b>1-6 / WHEEL</b> weapons &amp; C4</div><div><b>HOLD E</b> plant / defuse</div><div><b>G</b> drop C4 bomb</div><div><b>R</b> reload</div>
+        <div><b>HOLD V</b> voice (ALL+ENEMY)</div><div><b>HOLD T</b> voice (TEAM)</div><div><b>M</b> switch team</div><div><b>Y / U</b> all / team chat</div>
       </div>
     </section>
 
     <section class="panel right">
-      <h2>GLOBAL TOP 15</h2>
+      <h2>FRIEND LEADERBOARD</h2>
       <table class="lb">
         <thead><tr><th>#</th><th>Rank</th><th>Player</th><th>Kills</th><th>K/D</th><th>HS</th><th>ELO</th></tr></thead>
         <tbody id="lbBody"></tbody>
       </table>
       <div class="ranks-legend">
-        <div>Kill +20 ELO (+5 HS, +10 knife) &nbsp;|&nbsp; Death -12 ELO</div>
+        <div>Kill +20 ELO (+5 HS, +10 knife) &nbsp;|&nbsp; Plant +15 &nbsp;|&nbsp; Defuse +25 &nbsp;|&nbsp; Death -12</div>
       </div>
     </section>
   </div>
@@ -99,28 +110,54 @@
   <canvas id="radar" width="180" height="180"></canvas>
   <div id="pingBox">PING <span id="pingVal">0 ms</span></div>
 
-  <!-- CS-style Top-Center TDM Timer & Scoreboard -->
+  <!-- Voice Chat HUD & Live Speaker Pills -->
+  <div id="voiceHud" class="voice-hud">
+    <div class="vh-bar">
+      <button type="button" id="btnVoiceMode" class="vh-btn" title="Toggle Push-To-Talk / Open Mic (Key: K)">&#127908; PTT (V=ALL / T=TEAM)</button>
+      <button type="button" id="btnVoiceMute" class="vh-btn icon" title="Mute/Unmute Voice Chat (Key: N)">&#128266;</button>
+    </div>
+    <div id="voiceHint" class="vh-sub">Hold [V] All/Enemies &bull; Hold [T] Team</div>
+    <div id="voiceSpeakers" class="vh-speakers"></div>
+  </div>
+
+  <!-- CS2 Top-Center Round / TDM Scoreboard -->
   <div id="tdmHud" class="tdm-hud hidden">
     <div class="th-side ct">
+      <span id="tdmCTAlive" class="th-alive hidden">0 ALIVE</span>
       <span class="th-tag">CT</span>
       <span id="tdmCTScore" class="th-num">0</span>
     </div>
-    <div class="th-mid">
-      <div id="tdmTimer" class="th-timer">10:00</div>
-      <div id="tdmMeta" class="th-meta">FIRST TO 50</div>
+    <div class="th-mid" id="tdmMidBox">
+      <div id="tdmTimer" class="th-timer">01:55</div>
+      <div id="tdmMeta" class="th-meta">ROUND 1 &bull; TO 13</div>
     </div>
     <div class="th-side t">
       <span id="tdmTScore" class="th-num">0</span>
       <span class="th-tag">T</span>
+      <span id="tdmTAlive" class="th-alive hidden">0 ALIVE</span>
     </div>
   </div>
 
-  <!-- TDM Victory / Intermission Banner -->
+  <!-- Round / Match Victory Banner -->
   <div id="tdmEnd" class="tdm-end hidden">
     <div id="tdmEndTitle" class="te-title">COUNTER-TERRORISTS WIN!</div>
-    <div id="tdmEndScore" class="te-score">50 - 32</div>
-    <div id="tdmEndMvp" class="te-mvp">MVP: Player</div>
-    <div id="tdmEndNext" class="te-next">Next match starting in 6s...</div>
+    <div id="tdmEndScore" class="te-score">1 - 0</div>
+    <div id="tdmEndMvp" class="te-mvp">Bomb has been defused!</div>
+    <div id="tdmEndNext" class="te-next">Next round starting in 5s...</div>
+  </div>
+
+  <!-- CS2 Bomb Prompts, Carrier Badge & Plant/Defuse Progress Bar -->
+  <div id="c4CarrierBadge" class="c4-badge hidden">&#128163; YOU CARRY THE C4 &mdash; GO TO SITE A OR B &amp; HOLD [E] (G to drop)</div>
+  <div id="bombPrompt" class="bomb-prompt hidden">HOLD [E] TO PLANT C4</div>
+  <div id="bombProgWrap" class="bomb-prog hidden">
+    <div id="bombProgLabel" class="bp-lbl">PLANTING C4...</div>
+    <div class="bp-track"><div id="bombProgFill" class="bp-fill"></div></div>
+  </div>
+
+  <!-- CS2 Spectator Bar (when eliminated in Bomb Defusal mode) -->
+  <div id="specHud" class="spec-hud hidden">
+    <div class="sp-top">SPECTATING <span id="specName">Teammate</span></div>
+    <div id="specSub" class="sp-sub">Click or SPACE to switch player &bull; Respawning next round</div>
   </div>
 
   <div id="killfeed"></div>
@@ -159,8 +196,8 @@
     <div id="kcWho"></div>
     <div id="kcWith"></div>
     <div id="kcDelta"></div>
-    <div class="kc-bar"><div id="kcBar"></div></div>
-    <div class="kc-sub">Respawning...</div>
+    <div id="kcBarWrap" class="kc-bar"><div id="kcBar"></div></div>
+    <div id="kcSub" class="kc-sub">Respawning...</div>
   </div>
 
   <div id="scoreboard" class="hidden">
@@ -181,6 +218,7 @@
     <h2>PAUSED</h2>
     <p id="pauseDesc">The match keeps running while paused.</p>
     <button id="btnResume" class="play small">RESUME</button>
+    <button id="btnPauseMic" class="ghost big">&#127908; MIC MODE: PUSH-TO-TALK (V / T)</button>
     <button id="btnSwitchTeam" class="ghost big hidden">SWITCH TEAM (M)</button>
     <button id="btnPauseSettings" class="ghost big">&#9881; SETTINGS</button>
     <button id="btnLeave" class="ghost big">LEAVE MATCH</button>
@@ -216,8 +254,12 @@
       <input id="setSens" type="range" min="0.2" max="3" step="0.05">
       <label>Field of view <span id="setFovVal"></span></label>
       <input id="setFov" type="range" min="60" max="110" step="1">
-      <label>Master volume <span id="setVolVal"></span></label>
+      <label>Game SFX volume <span id="setVolVal"></span></label>
       <input id="setVol" type="range" min="0" max="100" step="1">
+      <label>Voice chat volume <span id="setVoiceVolVal"></span></label>
+      <input id="setVoiceVol" type="range" min="0" max="100" step="1">
+      <label>Microphone setup</label>
+      <button type="button" id="btnEnableMic" class="ghost">&#127908; ALLOW MICROPHONE</button>
       <h4>CROSSHAIR</h4><span></span>
       <label>Color</label>
       <input id="setChColor" type="color">
