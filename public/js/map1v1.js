@@ -181,6 +181,72 @@ const teamSpawns = {
 
 const spawns = [...teamSpawns.CT, ...teamSpawns.T];
 
+const WP_COORDS = [
+  // CT spawn row
+  [-10.5, -9.6], [0, -9.6], [10.5, -9.6],
+  // CT mid row
+  [-15.5, -3.4], [-9.6, -3.4], [0, -3.4], [9.6, -3.4], [15.5, -3.4],
+  // Center lane gaps
+  [-10.0, 0], [-4.85, 0], [4.85, 0], [10.0, 0],
+  // T mid row
+  [-15.5, 3.4], [-9.6, 3.4], [0, 3.4], [9.6, 3.4], [15.5, 3.4],
+  // T spawn row
+  [-10.5, 9.6], [0, 9.6], [10.5, 9.6],
+];
+
+const waypoints = WP_COORDS.map(([x, z], i) => ({ id: i, x, y: 0.02, z }));
+
+function walkable(a, b) {
+  const dx = b.x - a.x, dz = b.z - a.z, d = Math.hypot(dx, dz);
+  let y = a.y;
+  const n = Math.ceil(d / 0.4);
+  for (let i = 1; i <= n; i++) {
+    const x = a.x + (dx * i) / n, z = a.z + (dz * i) / n;
+    const g = groundAt(x, z, y);
+    if (y - g > STEP + 0.01) return false;
+    y = g;
+    if (blockedAt(x, y, z, STAND_H)) return false;
+  }
+  return true;
+}
+
+const WP_N = waypoints.length;
+const adj = Array.from({ length: WP_N }, () => []);
+for (let i = 0; i < WP_N; i++) {
+  for (let j = i + 1; j < WP_N; j++) {
+    const a = waypoints[i], b = waypoints[j];
+    const d = Math.hypot(a.x - b.x, a.z - b.z);
+    if (d > 14) continue;
+    if (walkable(a, b) && walkable(b, a)) { adj[i].push({ to: j, d }); adj[j].push({ to: i, d }); }
+  }
+}
+
+const INF = 1e9;
+const dist = Array.from({ length: WP_N }, (_, i) => Array.from({ length: WP_N }, (_, j) => (i === j ? 0 : INF)));
+const nextHop = Array.from({ length: WP_N }, () => new Array(WP_N).fill(-1));
+for (let i = 0; i < WP_N; i++) for (const e of adj[i]) { dist[i][e.to] = e.d; nextHop[i][e.to] = e.to; }
+for (let k = 0; k < WP_N; k++) for (let i = 0; i < WP_N; i++) for (let j = 0; j < WP_N; j++) {
+  if (dist[i][k] + dist[k][j] < dist[i][j]) { dist[i][j] = dist[i][k] + dist[k][j]; nextHop[i][j] = nextHop[i][k]; }
+}
+
+export function nearestWaypoint(x, y, z) {
+  let best = 0, bd = Infinity;
+  for (let i = 0; i < WP_N; i++) {
+    const w = waypoints[i];
+    const d = Math.hypot(w.x - x, w.z - z) + Math.abs(w.y - y) * 2;
+    if (d < bd && (d < 5 || lineOfSight(x, y + 1, z, w.x, w.y + 1, w.z))) { bd = d; best = i; }
+  }
+  if (bd === Infinity) {
+    for (let i = 0; i < WP_N; i++) {
+      const w = waypoints[i], d = Math.hypot(w.x - x, w.z - z);
+      if (d < bd) { bd = d; best = i; }
+    }
+  }
+  return best;
+}
+export function nextWaypointToward(from, to) { return from === to ? to : nextHop[from][to]; }
+export function waypointReachable(from, to) { return from === to || nextHop[from][to] >= 0; }
+
 export const MAP = {
   boxes,
   ramps: [],
@@ -188,6 +254,8 @@ export const MAP = {
   graffiti: [],
   spawns,
   teamSpawns,
+  waypoints,
+  edges: adj,
   size: HALF * 2,
 };
 

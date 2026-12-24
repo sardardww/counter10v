@@ -22,7 +22,8 @@ const DATA_DIR = path.join(ROOT, "data");
 const LB_FILE = path.join(DATA_DIR, "leaderboard.json");
 
 const TICK_MS = 50;             // 20Hz
-const MIN_BOT_PLAYERS = 6;      // only used in "bots" mode
+const MAX_BOTS_BY_MODE = { bomb: 20, tdm: 20, ffa: 30, bots: 30, "1v1": 6 };
+const DEFAULT_BOTS_BY_MODE = { bomb: 0, tdm: 0, ffa: 0, bots: 5, "1v1": 0 };
 const RESPAWN_MS = 2500;
 const PROTECT_MS = 2000;
 const MAX_ROOM_HUMANS = 24;     // easily handles 10-20 friend lobbies
@@ -49,7 +50,14 @@ const DUEL_FREEZE_MS = 2000;
 const DUEL_ROUND_MS = 60 * 1000;
 const DUEL_POST_ROUND_MS = 2800;
 const DUEL_INTERMISSION_MS = 5500;
-const BOT_NAMES = ["Sandstorm", "Rusty", "Nomad", "Scorpion", "Dune", "Mirage", "Tuco", "Cactus", "Bedouin", "Camel", "Oasis", "Pharaoh"];
+const BOT_NAMES = [
+  "Sandstorm", "Rusty", "Nomad", "Scorpion", "Dune", "Mirage",
+  "Tuco", "Cactus", "Bedouin", "Camel", "Oasis", "Pharaoh",
+  "Viper", "Kestrel", "Jackal", "Falcon", "Raptor", "Cobra",
+  "Golem", "Valkyrie", "Bandit", "Striker", "Mantis", "Hawk",
+  "Dagger", "Reaper", "Warden", "Titan", "Specter", "Ghost",
+  "Cipher", "Vector", "Anubis", "Sphinx",
+];
 const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4"];
 
 let MAPLIB = null;
@@ -210,6 +218,8 @@ function makeRoom(mode) {
     mode,
     key: "room:" + mode,
     players: new Map(), // id -> player
+    targetBots: DEFAULT_BOTS_BY_MODE[mode] ?? 0,
+    maxBots: MAX_BOTS_BY_MODE[mode] ?? 20,
     teamScore: { T: 0, CT: 0 },
     matchPhase: "live", // used in tdm
     matchEndsAt: 0,
@@ -585,30 +595,108 @@ function spawnPlayer(p, slotIndex) {
   }
 }
 
-// Bots ONLY exist inside the "bots" room!
-function balanceBots() {
-  const room = rooms.bots;
-  const humans = roomHumanCount(room);
-  const want = humans > 0 ? Math.max(0, MIN_BOT_PLAYERS - humans) : 5;
+function syncRoomBots(room) {
+  if (!room) return;
+  const want = clamp(room.targetBots | 0, 0, room.maxBots);
+  room.targetBots = want;
   let have = roomBotCount(room);
+  const removed = have > want;
+  const added = have < want;
+
   while (have > want) {
+    const preferTeam = isTeamMode(room.mode)
+      ? (() => {
+          const tc = teamCounts(room);
+          return tc.ctTotal > tc.tTotal ? "CT" : tc.tTotal > tc.ctTotal ? "T" : null;
+        })()
+      : null;
     let victim = null;
-    for (const p of room.players.values()) if (p.bot && (!p.alive || !victim)) { victim = p; if (!p.alive) break; }
+    for (const p of room.players.values()) {
+      if (!p.bot) continue;
+      if (!victim) { victim = p; continue; }
+      const pMatch = preferTeam && p.team === preferTeam ? 1 : 0;
+      const vMatch = preferTeam && victim.team === preferTeam ? 1 : 0;
+      if (pMatch > vMatch || (pMatch === vMatch && !p.alive && victim.alive)) {
+        victim = p;
+      }
+    }
     if (!victim) break;
+    if (room.mode === "bomb" && room.bomb) {
+      if (room.bomb.carrierId === victim.id) dropBombFromPlayer(victim, false);
+      if (room.bomb.planting && room.bomb.planting.id === victim.id) room.bomb.planting = null;
+      if (room.bomb.defusing && room.bomb.defusing.id === victim.id) room.bomb.defusing = null;
+    }
     room.players.delete(victim.id);
     if (io) io.to(room.key).emit("leave", { id: victim.id });
     have--;
   }
+
   while (have < want) {
     const used = new Set([...room.players.values()].map((p) => p.name));
     const pool = BOT_NAMES.filter((n) => !used.has(n));
     const name = pool.length ? pool[Math.floor(Math.random() * pool.length)] : "Bot" + nextId;
-    const b = makePlayer(room, { name, skin: Math.floor(Math.random() * 6), bot: true, team: "" });
+    const team = isTeamMode(room.mode) ? autoBalanceTeam(room, null) : "";
+    const b = makePlayer(room, { name, skin: Math.floor(Math.random() * 6), bot: true, team });
     b.ping = 0;
     spawnPlayer(b);
     have++;
   }
+
+  if (removed) {
+    if (room.mode === "bomb" && room.bomb) {
+      if (!room.bomb.carrierId && !room.bomb.dropped && !room.bomb.planted && (room.bomb.phase === "freeze" || room.bomb.phase === "live")) {
+        assignBombCarrier(room);
+      }
+      checkBombElimination(room);
+      broadcastBomb(room);
+    } else if (room.mode === "1v1") {
+      if (room.matchPhase === "live") {
+        const tc = teamCounts(room);
+        if (tc.ctTotal > 0 && tc.tTotal > 0 && (tc.ctAlive === 0 || tc.tAlive === 0)) {
+          endDuelRound(room, tc.ctAlive > 0 ? "CT" : "T", "Opponent eliminated");
+        } else if (io) {
+          io.to(room.key).emit("duel", duelPayload(room));
+        }
+      } else if (io) {
+        io.to(room.key).emit("duel", duelPayload(room));
+      }
+    }
+  }
+
+  if (added) {
+    if (room.mode === "bomb" && room.bomb && roomHumanCount(room) > 0) {
+      const tc = teamCounts(room);
+      if (!room.bomb.bothTeamsActive && tc.ctTotal > 0 && tc.tTotal > 0) {
+        resetBombMatch(room, "Both teams ready! Match LIVE — Round 1!");
+      } else if ((room.bomb.phase === "freeze" || room.bomb.phase === "live") && !room.bomb.carrierId && !room.bomb.dropped && !room.bomb.planted) {
+        assignBombCarrier(room);
+        broadcastBomb(room);
+      } else {
+        broadcastBomb(room);
+      }
+    } else if (room.mode === "1v1" && io && roomHumanCount(room) > 0) {
+      io.to(room.key).emit("duel", duelPayload(room));
+    }
+  }
+
   room.rosterDirty = true;
+  if (io) io.to(room.key).emit("ros", roster(room));
+}
+
+function setRoomBots(room, nextCount, actorName = "") {
+  if (!room) return { mode: "", count: 0, max: 0 };
+  const clamped = clamp(Math.trunc(Number(nextCount) || 0), 0, room.maxBots);
+  const prev = room.targetBots;
+  room.targetBots = clamped;
+  syncRoomBots(room);
+  const payload = { mode: room.mode, count: room.targetBots, max: room.maxBots };
+  if (io) {
+    io.to(room.key).emit("bots:sync", payload);
+    if (actorName && clamped !== prev) {
+      io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: `${actorName} set AI bots to ${clamped}/${room.maxBots}`, sys: 1 });
+    }
+  }
+  return payload;
 }
 
 // ----------------------------------------------------------------------------
@@ -660,6 +748,8 @@ function duelPayload(room) {
     mvp: room.matchMvp || "",
     ctAlive: tc.ctAlive,
     tAlive: tc.tAlive,
+    ctTotal: tc.ctTotal,
+    tTotal: tc.tTotal,
   };
 }
 function startDuelRound(room, announce) {
@@ -784,8 +874,13 @@ function killPlayer(victim, killer, weaponId, hs, dist) {
       endTdmMatch(room, "Score limit reached.");
     }
   } else if (room.mode === "1v1") {
-    const winSide = victim.team === "CT" ? "T" : "CT";
-    endDuelRound(room, winSide, self ? "Fall damage" : `${killer.name} won the duel!`);
+    const tc = teamCounts(room);
+    if (tc.ctAlive === 0 || tc.tAlive === 0) {
+      const winSide = tc.ctAlive === 0 ? "T" : "CT";
+      endDuelRound(room, winSide, self ? "Fall damage" : `${killer.name} won the duel!`);
+    } else if (io) {
+      io.to(room.key).emit("duel", duelPayload(room));
+    }
   } else if (room.mode === "bomb") {
     checkBombElimination(room);
     broadcastBomb(room);
@@ -831,11 +926,10 @@ function fireBullet(shooter, dir, weaponId) {
   }
   io.to(room.key).emit("shot", msg);
   shooter.lastShotAt = t;
-  if (room.mode === "bots") {
-    for (const b of room.players.values()) {
-      if (!b.bot || !b.alive || b === shooter || !b.ai) continue;
-      if (Math.hypot(b.x - shooter.x, b.z - shooter.z) < 35 && !b.ai.target) b.ai.heard = { x: shooter.x, y: shooter.y, z: shooter.z, t };
-    }
+  for (const b of room.players.values()) {
+    if (!b.bot || !b.alive || b === shooter || !b.ai) continue;
+    if (isSameTeam(b, shooter)) continue;
+    if (Math.hypot(b.x - shooter.x, b.z - shooter.z) < 35 && !b.ai.target) b.ai.heard = { x: shooter.x, y: shooter.y, z: shooter.z, t };
   }
 }
 
@@ -920,7 +1014,7 @@ function doMelee(p, kind) {
 }
 
 // ----------------------------------------------------------------------------
-//  Easier Smart AI bots (ONLY in "bots" mode)
+//  Easier Smart AI bots (available in ALL modes)
 // ----------------------------------------------------------------------------
 const BOT_SPEED = 5.2;
 
@@ -936,16 +1030,19 @@ function initBotAI(b) {
     goal: -1, cur: -1, stuckT: 0, lastX: b.x, lastZ: b.z, stuckN: 0, wanderT: 0,
     heard: null, switchT: 0, yawGoal: b.yaw,
   };
-  b.ai.cur = MAPLIB.nearestWaypoint(b.x, b.y, b.z);
+  const ML = mapFor(b.room);
+  b.ai.cur = ML.nearestWaypoint(b.x, b.y, b.z);
   botNewGoal(b);
 }
 
 function botNewGoal(b) {
-  const wps = MAPLIB.MAP.waypoints;
+  const ML = mapFor(b.room);
+  const wps = ML.MAP.waypoints;
   const ai = b.ai;
+  const minD = b.room.mode === "1v1" ? 6 : 14;
   for (let tries = 0; tries < 12; tries++) {
     const g = Math.floor(Math.random() * wps.length);
-    if (g !== ai.cur && MAPLIB.waypointReachable(ai.cur, g) && Math.hypot(wps[g].x - b.x, wps[g].z - b.z) > 14) { ai.goal = g; return; }
+    if (g !== ai.cur && ML.waypointReachable(ai.cur, g) && Math.hypot(wps[g].x - b.x, wps[g].z - b.z) > minD) { ai.goal = g; return; }
   }
   ai.goal = Math.floor(Math.random() * wps.length);
 }
@@ -966,11 +1063,13 @@ function gaussish() { return (Math.random() + Math.random() + Math.random() - 1.
 function botSense(b, t) {
   const ai = b.ai;
   const room = b.room;
+  const ML = mapFor(room);
   const eye = [b.x, b.y + 1.6, b.z];
   let best = null, bd = Infinity;
   const fwd = [-Math.sin(b.yaw), -Math.cos(b.yaw)];
   for (const v of room.players.values()) {
     if (v === b || !v.alive || v.protUntil > t) continue;
+    if (isSameTeam(b, v)) continue;
     const dx = v.x - b.x, dz = v.z - b.z, d = Math.hypot(dx, dz);
     if (d > 62 || d < 1e-3) continue;
     const dot = (dx * fwd[0] + dz * fwd[1]) / d;
@@ -978,8 +1077,8 @@ function botSense(b, t) {
     if (dot < 0.42 && !(ai.target === v.id) && !recentlyHurt && d > 8) continue;
     if (d >= bd) continue;
     const vh = v.crouch ? 1.2 : 1.8;
-    if (MAPLIB.lineOfSight(eye[0], eye[1], eye[2], v.x, v.y + vh * 0.62, v.z) ||
-        MAPLIB.lineOfSight(eye[0], eye[1], eye[2], v.x, v.y + vh - 0.15, v.z)) { best = v; bd = d; }
+    if (ML.lineOfSight(eye[0], eye[1], eye[2], v.x, v.y + vh * 0.62, v.z) ||
+        ML.lineOfSight(eye[0], eye[1], eye[2], v.x, v.y + vh - 0.15, v.z)) { best = v; bd = d; }
   }
   if (best) {
     if (ai.target !== best.id) { ai.target = best.id; ai.reactT = ai.react * rnd(0.85, 1.25); ai.burst = 0; ai.burstPause = 0; }
@@ -987,19 +1086,25 @@ function botSense(b, t) {
     ai.seenT = t;
   } else if (ai.target) {
     const tv = room.players.get(ai.target);
-    if (!tv || !tv.alive || t - ai.seenT > 2200) ai.target = null;
+    if (!tv || !tv.alive || isSameTeam(b, tv) || t - ai.seenT > 2200) ai.target = null;
   }
 }
 
 function botStep(b, dt, t) {
   const ai = b.ai;
   const room = b.room;
+  const ML = mapFor(room);
   if (!ai) return;
+  if ((room.mode === "bomb" && room.bomb && room.bomb.phase === "freeze") || (room.mode === "1v1" && room.matchPhase === "freeze")) {
+    b.vx = 0; b.vz = 0;
+    return;
+  }
+  const canFight = canFightInRoom(room);
   ai.senseT -= dt;
   if (ai.senseT <= 0) { ai.senseT = rnd(0.18, 0.3); botSense(b, t); }
 
   const target = ai.target ? room.players.get(ai.target) : null;
-  const visible = !!target && target.alive && t - ai.seenT < 300;
+  const visible = !!target && target.alive && !isSameTeam(b, target) && t - ai.seenT < 300;
   let wishX = 0, wishZ = 0, moveMul = 1;
   const speedBase = BOT_SPEED * W[b.wep].speed;
 
@@ -1039,7 +1144,7 @@ function botStep(b, dt, t) {
     ai.burstPause -= dt;
     const wd = W[b.wep];
     const yawErr = Math.abs(((goalYaw - b.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
-    if (ai.reactT <= 0 && yawErr < 0.15 && t >= b.nextFire && !(b.reloadEnd > t)) {
+    if (canFight && ai.reactT <= 0 && yawErr < 0.15 && t >= b.nextFire && !(b.reloadEnd > t)) {
       if (wd.melee) {
         if (dist < 2.2) doMelee(b, Math.random() < 0.2 ? "stab" : "slash");
       } else if (am.mag > 0 && dist < 80) {
@@ -1055,17 +1160,18 @@ function botStep(b, dt, t) {
     }
   } else {
     if (ai.heard && t - ai.heard.t < 3500 && ai.goal !== -2) {
-      ai.goal = MAPLIB.nearestWaypoint(ai.heard.x, ai.heard.y, ai.heard.z);
+      ai.goal = ML.nearestWaypoint(ai.heard.x, ai.heard.y, ai.heard.z);
       ai.heard = null;
     } else if (ai.lastSeen && t - ai.lastSeen.t < 3000 && !ai.chasing) {
-      ai.goal = MAPLIB.nearestWaypoint(ai.lastSeen.x, ai.lastSeen.y, ai.lastSeen.z);
+      ai.goal = ML.nearestWaypoint(ai.lastSeen.x, ai.lastSeen.y, ai.lastSeen.z);
       ai.chasing = true;
     }
     if (t - (ai.lastSeen ? ai.lastSeen.t : 0) > 3500) ai.chasing = false;
-    const wps = MAPLIB.MAP.waypoints;
-    if (ai.cur < 0) ai.cur = MAPLIB.nearestWaypoint(b.x, b.y, b.z);
-    let next = ai.cur === ai.goal ? ai.goal : MAPLIB.nextWaypointToward(ai.cur, ai.goal);
-    if (next < 0) { ai.cur = MAPLIB.nearestWaypoint(b.x, b.y, b.z); botNewGoal(b); next = ai.cur; }
+    const wps = ML.MAP.waypoints;
+    if (ai.cur < 0 || ai.cur >= wps.length) ai.cur = ML.nearestWaypoint(b.x, b.y, b.z);
+    if (ai.goal < 0 || ai.goal >= wps.length) botNewGoal(b);
+    let next = ai.cur === ai.goal ? ai.goal : ML.nextWaypointToward(ai.cur, ai.goal);
+    if (next < 0 || next >= wps.length) { ai.cur = ML.nearestWaypoint(b.x, b.y, b.z); botNewGoal(b); next = ai.cur; }
     const w = wps[next];
     const dx = w.x - b.x, dz = w.z - b.z, d = Math.hypot(dx, dz);
     if (d < 1.4) {
@@ -1090,7 +1196,7 @@ function botStep(b, dt, t) {
     if (moved < 0.8 && (wishX || wishZ)) {
       ai.stuckN++;
       if (b.onGround) b.vy = 7.6;
-      if (ai.stuckN > 2) { ai.cur = MAPLIB.nearestWaypoint(b.x, b.y, b.z); botNewGoal(b); ai.stuckN = 0; }
+      if (ai.stuckN > 2) { ai.cur = ML.nearestWaypoint(b.x, b.y, b.z); botNewGoal(b); ai.stuckN = 0; }
     } else ai.stuckN = 0;
     ai.stuckT = 0; ai.lastX = b.x; ai.lastZ = b.z;
   }
@@ -1100,8 +1206,10 @@ function botStep(b, dt, t) {
   b.vx = (wishX / wl) * sp * (wishX || wishZ ? 1 : 0);
   b.vz = (wishZ / wl) * sp * (wishX || wishZ ? 1 : 0);
   b.h = 1.8;
-  for (let i = 0; i < 2; i++) MAPLIB.moveEntity(b, dt / 2);
-  b.x = clamp(b.x, -68.5, 68.5); b.z = clamp(b.z, -68.5, 68.5);
+  for (let i = 0; i < 2; i++) ML.moveEntity(b, dt / 2);
+  const limX = room.mode === "1v1" ? 17.4 : 68.5;
+  const limZ = room.mode === "1v1" ? 11.4 : 68.5;
+  b.x = clamp(b.x, -limX, limX); b.z = clamp(b.z, -limZ, limZ);
   b.crouch = false;
 }
 
@@ -1393,21 +1501,22 @@ function teamRoomList(room) {
 }
 
 function lobbyInfo() {
+  const modeBots = (r) => ({ bots: roomBotCount(r), targetBots: r.targetBots, maxBots: r.maxBots });
   const bombH = roomHumanCount(rooms.bomb);
   const duelH = roomHumanCount(rooms["1v1"]);
   const tdmH = roomHumanCount(rooms.tdm);
   const ffaH = roomHumanCount(rooms.ffa);
   const botsH = roomHumanCount(rooms.bots);
-  const botsB = roomBotCount(rooms.bots);
+  const totalBots = MODES.reduce((acc, m) => acc + roomBotCount(rooms[m]), 0);
   return {
     humans: bombH + duelH + tdmH + ffaH + botsH,
-    bots: botsB,
+    bots: totalBots,
     modes: {
-      bomb: { humans: bombH, ...teamRoomList(rooms.bomb), ...bombPayload(rooms.bomb) },
-      "1v1": { humans: duelH, ...teamRoomList(rooms["1v1"]), ...duelPayload(rooms["1v1"]) },
-      tdm: { humans: tdmH, ...teamRoomList(rooms.tdm), ...tdmPayload(rooms.tdm) },
-      ffa: { humans: ffaH },
-      bots: { humans: botsH, bots: botsB },
+      bomb: { humans: bombH, ...modeBots(rooms.bomb), ...teamRoomList(rooms.bomb), ...bombPayload(rooms.bomb) },
+      "1v1": { humans: duelH, ...modeBots(rooms["1v1"]), ...teamRoomList(rooms["1v1"]), ...duelPayload(rooms["1v1"]) },
+      tdm: { humans: tdmH, ...modeBots(rooms.tdm), ...teamRoomList(rooms.tdm), ...tdmPayload(rooms.tdm) },
+      ffa: { humans: ffaH, ...modeBots(rooms.ffa) },
+      bots: { humans: botsH, ...modeBots(rooms.bots) },
     },
     top: topBoard(15),
   };
@@ -1445,7 +1554,7 @@ function onConnection(sock) {
     sock.join(room.key);
 
     if (mode === "bots") {
-      balanceBots();
+      syncRoomBots(room);
       spawnPlayer(p);
     } else if (mode === "1v1") {
       // Auto-assign opposite faction if both are picked
@@ -1497,6 +1606,7 @@ function onConnection(sock) {
       cb({
         id: p.id, name: p.name, mode, team: p.team, t: now(),
         roster: roster(room),
+        bots: { count: room.targetBots, max: room.maxBots },
         tdm: mode === "tdm" ? tdmPayload(room) : null,
         duel: mode === "1v1" ? duelPayload(room) : null,
         bomb: mode === "bomb" ? bombPayload(room) : null,
@@ -1507,6 +1617,18 @@ function onConnection(sock) {
     const specNote = (mode === "bomb" && !p.alive) ? " (spectating current round)" : "";
     io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: p.name + tag + " joined the match" + specNote, sys: 1 });
     room.rosterDirty = true;
+  });
+
+  sock.on("bots:set", (d, cb) => {
+    d = d || {};
+    const targetRoom = p ? p.room : (MODES.includes(d.mode) ? rooms[d.mode] : null);
+    if (!targetRoom) return;
+    let next;
+    if (typeof d.delta === "number" && isFinite(d.delta)) next = targetRoom.targetBots + Math.trunc(d.delta);
+    else if (typeof d.count === "number" && isFinite(d.count)) next = Math.trunc(d.count);
+    else return;
+    const res = setRoomBots(targetRoom, next, p ? p.name : "");
+    if (typeof cb === "function") cb({ ok: true, ...res });
   });
 
   sock.on("switchTeam", (d, cb) => {
@@ -1719,10 +1841,8 @@ function onConnection(sock) {
     io.to(room.key).emit("leave", { id: p.id });
     io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: p.name + " left the match", sys: 1 });
     room.rosterDirty = true;
-    const wasBots = room.mode === "bots";
     const wasBomb = room.mode === "bomb";
     p = null;
-    if (wasBots) balanceBots();
     if (wasBomb) {
       if (room.bomb && !room.bomb.carrierId && !room.bomb.dropped && !room.bomb.planted && (room.bomb.phase === "freeze" || room.bomb.phase === "live")) {
         assignBombCarrier(room);
@@ -1759,7 +1879,7 @@ async function attach(httpServer) {
         G.io.on("connection", onConnection);
         G.httpServer = httpServer;
         io = G.io;
-        balanceBots();
+        syncRoomBots(rooms.bots);
         G.timer = setInterval(() => { try { tick(); } catch (e) { console.error("[tick]", e); } }, TICK_MS);
       }
       io = G.io;
@@ -1772,7 +1892,7 @@ async function attach(httpServer) {
 
 async function getLobby() { await boot(); return lobbyInfo(); }
 
-module.exports = { attach, getLobby };
+module.exports = { attach, getLobby, setRoomBots };
 
 // Standalone mode: node server.js
 if (require.main === module) {
@@ -1781,6 +1901,7 @@ if (require.main === module) {
   const app = express();
   const server = http.createServer(app);
   app.set("trust proxy", 1);
+  app.use(express.json());
   app.use(express.static(path.join(ROOT, "public")));
   app.get("/api/health", (_req, res) => res.json({ ok: true }));
   app.get("/api/lobby", async (_req, res) => {
@@ -1790,6 +1911,24 @@ if (require.main === module) {
     } catch (err) {
       console.error("[lobby]", err);
       res.status(500).json({ humans: 0, bots: 0, top: [], error: "server error" });
+    }
+  });
+  app.post("/api/bots", async (req, res) => {
+    try {
+      await boot();
+      const body = req.body || {};
+      const mode = body.mode;
+      if (!MODES.includes(mode)) return res.status(400).json({ ok: false, error: "invalid mode" });
+      const room = rooms[mode];
+      let next;
+      if (typeof body.delta === "number" && isFinite(body.delta)) next = room.targetBots + Math.trunc(body.delta);
+      else if (typeof body.count === "number" && isFinite(body.count)) next = Math.trunc(body.count);
+      else return res.status(400).json({ ok: false, error: "missing delta or count" });
+      const out = setRoomBots(room, next);
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      console.error("[api/bots]", err);
+      res.status(500).json({ ok: false, error: "server error" });
     }
   });
   const port = parseInt(process.env.PORT || "3000", 10);

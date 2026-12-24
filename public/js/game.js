@@ -28,6 +28,7 @@ const lerpAngle = (a, b, t) => { let d = ((b - a + Math.PI * 3) % (Math.PI * 2))
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const hex = (n) => "#" + n.toString(16).padStart(6, "0");
 const isTeamMode = (m) => m === "bomb" || m === "tdm" || m === "1v1";
+const DEFAULT_MAX_BOTS = { bomb: 20, tdm: 20, ffa: 30, bots: 30, "1v1": 6 };
 const MODE_LABELS = {
   bomb: "CS2 Bomb Defusal • MR12",
   "1v1": "1v1 Aim Arena • First to 9",
@@ -192,6 +193,7 @@ const S = {
   kills: 0, deaths: 0, multi: 0, lastKillT: 0, hsStreak: 0, roundKills: [],
   chatOpen: false, chatTeamOnly: false, ping: 0, lastSnapFlags: 0,
   sbShown: false, lastPopT: 0, lobbyInfo: { humans: 0, bots: 0, top: [], modes: null },
+  bots: { count: 0, max: 20 },
 };
 const P = {
   x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, yaw: 0, pitch: 0, onGround: true, h: 1.8, crouchT: 0, alive: false, hp: 100, armor: 100,
@@ -422,6 +424,73 @@ function updateLobbyTeamPreview() {
   }
 }
 
+function renderLobbyBotsUI() {
+  const md = S.lobbyInfo && S.lobbyInfo.modes && S.lobbyInfo.modes[selMode];
+  const count = md ? (md.targetBots ?? md.bots ?? 0) : (selMode === "bots" ? 5 : 0);
+  const max = (md && md.maxBots) || DEFAULT_MAX_BOTS[selMode] || 20;
+  const ctrl = $("lobbyBotsCtrl");
+  const val = $("lobbyBotVal");
+  const sub = $("lobbyBotsSub");
+  const minus = $("btnLobbyBotMinus");
+  const plus = $("btnLobbyBotPlus");
+  if (val) val.textContent = `${count} / ${max}`;
+  if (sub) sub.textContent = `Shared room counter • Max ${max}`;
+  if (ctrl) ctrl.classList.toggle("has-bots", count > 0);
+  if (minus) minus.disabled = count <= 0;
+  if (plus) plus.disabled = count >= max;
+}
+
+function renderPauseBotsUI() {
+  const count = S.bots.count | 0;
+  const max = S.bots.max || DEFAULT_MAX_BOTS[S.mode] || 20;
+  const ctrl = $("pauseBotsCtrl");
+  const val = $("pauseBotVal");
+  const sub = $("pauseBotsSub");
+  const minus = $("btnPauseBotMinus");
+  const plus = $("btnPauseBotPlus");
+  if (val) val.textContent = `${count} / ${max}`;
+  if (sub) sub.textContent = `Shared room counter • Max ${max}`;
+  if (ctrl) ctrl.classList.toggle("has-bots", count > 0);
+  if (minus) minus.disabled = count <= 0;
+  if (plus) plus.disabled = count >= max;
+}
+
+async function adjustLobbyBots(delta) {
+  audio.init();
+  audio.uiClick();
+  try {
+    const r = await fetch("/api/bots", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: selMode, delta }),
+    });
+    const d = await r.json();
+    if (d && d.ok) {
+      if (!S.lobbyInfo.modes) S.lobbyInfo.modes = {};
+      S.lobbyInfo.modes[selMode] = { ...(S.lobbyInfo.modes[selMode] || {}), bots: d.count, targetBots: d.count, maxBots: d.max };
+      renderLobbyBotsUI();
+      pollLobby();
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function adjustMatchBots(delta) {
+  audio.init();
+  audio.uiClick();
+  if (!socket || !socket.connected) return;
+  socket.emit("bots:set", { delta }, (res) => {
+    if (res && res.ok) {
+      S.bots = { count: res.count, max: res.max };
+      renderPauseBotsUI();
+    }
+  });
+}
+
+$("btnLobbyBotMinus").addEventListener("click", () => adjustLobbyBots(-1));
+$("btnLobbyBotPlus").addEventListener("click", () => adjustLobbyBots(1));
+$("btnPauseBotMinus").addEventListener("click", () => adjustMatchBots(-1));
+$("btnPauseBotPlus").addEventListener("click", () => adjustMatchBots(1));
+
 function updateModeUI() {
   document.querySelectorAll("#modePicker .mode-btn").forEach((b) => {
     const active = b.dataset.mode === selMode;
@@ -445,6 +514,7 @@ function updateModeUI() {
   const sub = $("playSubHint");
   if (sub) sub.textContent = `${MODE_LABELS[selMode] || "CS2 Match"} • Instant Join`;
   updateLobbyTeamPreview();
+  renderLobbyBotsUI();
   rebuildPreview();
 }
 
@@ -565,12 +635,17 @@ async function pollLobby() {
     S.lobbyInfo = d;
     $("online").innerHTML = `<span class="dot"></span> <b>${d.humans}</b> Online`;
     if (d.modes) {
-      if (d.modes.bomb) $("modeBombCnt").textContent = `${d.modes.bomb.humans} online • Site A & B`;
-      if (d.modes["1v1"]) $("modeDuelCnt").textContent = `${d.modes["1v1"].humans} online • Symmetric 1v1 • First to 9`;
-      if (d.modes.tdm) $("modeTdmCnt").textContent = `${d.modes.tdm.humans} online • CT vs T`;
-      if (d.modes.ffa) $("modeFfaCnt").textContent = `${d.modes.ffa.humans} online • Solo PvP`;
-      if (d.modes.bots) $("modeBotsCnt").textContent = `${d.modes.bots.humans}P + ${d.modes.bots.bots} AI Bots`;
+      const bTxt = (m) => {
+        const c = (m && (m.targetBots ?? m.bots)) || 0;
+        return c > 0 ? ` • ${c} bot${c === 1 ? "" : "s"}` : "";
+      };
+      if (d.modes.bomb) $("modeBombCnt").textContent = `${d.modes.bomb.humans} online${bTxt(d.modes.bomb)} • Site A & B`;
+      if (d.modes["1v1"]) $("modeDuelCnt").textContent = `${d.modes["1v1"].humans} online${bTxt(d.modes["1v1"])} • First to 9`;
+      if (d.modes.tdm) $("modeTdmCnt").textContent = `${d.modes.tdm.humans} online${bTxt(d.modes.tdm)} • CT vs T`;
+      if (d.modes.ffa) $("modeFfaCnt").textContent = `${d.modes.ffa.humans} online${bTxt(d.modes.ffa)} • Solo PvP`;
+      if (d.modes.bots) $("modeBotsCnt").textContent = `${d.modes.bots.humans}P + ${d.modes.bots.targetBots ?? d.modes.bots.bots} AI Bots`;
       updateLobbyTeamPreview();
+      renderLobbyBotsUI();
     }
     renderLeaderboard(d.top || []);
   } catch (e) {
@@ -734,6 +809,7 @@ function sendJoinRequest(name) {
     S.clockInit = false;
     S.roundKills = [];
     renderKillCards();
+    if (r.bots) S.bots = { count: r.bots.count, max: r.bots.max };
     if (r.tdm) onTdm(r.tdm);
     if (r.duel) onDuel(r.duel);
     if (r.bomb) onBomb(r.bomb);
@@ -783,6 +859,12 @@ function connect(name) {
   socket.on("duel", onDuel);
   socket.on("bomb", onBomb);
   socket.on("bomb:event", onBombEvent);
+  socket.on("bots:sync", (d) => {
+    if (d && d.mode === S.mode) {
+      S.bots = { count: d.count, max: d.max };
+      renderPauseBotsUI();
+    }
+  });
   socket.on("reloading", (d) => { const r = remotes.get(d.id); if (r) { const sp = spatialFor(r.pos.x, r.pos.y, r.pos.z); if (sp.vol > 0.05) audio.click(0.35 * sp.vol, 0, 1000); } });
 
   setInterval(() => {
@@ -942,8 +1024,8 @@ function updateMatchHud() {
     const sc = d.score || { CT: 0, T: 0 };
     setText("tdmCTScore", String(sc.CT));
     setText("tdmTScore", String(sc.T));
-    renderAlivePips("ctPips", "ct", d.ctAlive ?? 0, 1);
-    renderAlivePips("tPips", "t", d.tAlive ?? 0, 1);
+    renderAlivePips("ctPips", "ct", d.ctAlive ?? 0, Math.max(1, d.ctTotal ?? 1));
+    renderAlivePips("tPips", "t", d.tAlive ?? 0, Math.max(1, d.tTotal ?? 1));
     $("tdmMidBox").classList.remove("planted");
     setText("tdmTimer", d.phase === "freeze" ? `00:0${Math.max(1, Math.ceil(rem / 1000))}` : fmtTime(rem));
     $("tdmTimer").classList.toggle("low", d.phase === "live" && rem < 10000);
@@ -1294,6 +1376,7 @@ function enterGame() {
         : "Free-For-All PvP — Hold [V] to talk on voice chat.";
   resetPlayBtn();
   syncFactionCrest();
+  renderPauseBotsUI();
   if (isTeamMode(S.mode)) updateMatchHud();
   updateVoiceUI();
   requestLock();
@@ -1622,16 +1705,22 @@ function renderScoreboard() {
       <div class="sb-team ct"><h4><span>COUNTER-TERRORISTS (${ct.length})</span><span>${sc.CT}</span></h4><table>${hdr}<tbody>${ct.map(sbRowHtml).join("") || '<tr><td colspan="7" class="empty">Empty</td></tr>'}</tbody></table></div>
       <div class="sb-team t"><h4><span>TERRORISTS (${tt.length})</span><span>${sc.T}</span></h4><table>${hdr}<tbody>${tt.map(sbRowHtml).join("") || '<tr><td colspan="7" class="empty">Empty</td></tr>'}</tbody></table></div>
     </div>`;
+    const humans = list.filter((r) => !r.b).length;
+    const bots = list.length - humans;
+    const botSuffix = bots > 0 ? ` + ${bots} AI Bot${bots === 1 ? "" : "s"}` : "";
     $("sbInfo").textContent = S.mode === "bomb"
-      ? `${list.length} Operator${list.length === 1 ? "" : "s"} • CS2 Bomb Defusal (Round ${(S.bomb && S.bomb.round) || 1}, First to 13)`
-      : `${list.length} Operator${list.length === 1 ? "" : "s"} • Team Deathmatch (First to ${(S.tdm && S.tdm.limit) || 50})`;
+      ? `${humans} Operator${humans === 1 ? "" : "s"}${botSuffix} • CS2 Bomb Defusal (Round ${(S.bomb && S.bomb.round) || 1}, First to 13)`
+      : S.mode === "1v1"
+        ? `${humans} Operator${humans === 1 ? "" : "s"}${botSuffix} • 1v1 Aim Arena (Round ${(S.duel && S.duel.round) || 1}, First to 9)`
+        : `${humans} Operator${humans === 1 ? "" : "s"}${botSuffix} • Team Deathmatch (First to ${(S.tdm && S.tdm.limit) || 50})`;
   } else {
     wrap.innerHTML = `<table><thead><tr><th>Tier</th><th>Callsign</th><th>Kills</th><th>Deaths</th><th>K/D</th><th>ELO</th><th>Ping</th></tr></thead><tbody id="sbBody">${list.map(sbRowHtml).join("")}</tbody></table>`;
     const humans = list.filter((r) => !r.b).length;
     const bots = list.length - humans;
+    const botSuffix = bots > 0 ? ` + ${bots} AI Bot${bots === 1 ? "" : "s"}` : "";
     $("sbInfo").textContent = S.mode === "bots"
-      ? `${humans} Operator${humans === 1 ? "" : "s"} + ${bots} AI Bot${bots === 1 ? "" : "s"} • Bot Practice`
-      : `${humans} Operator${humans === 1 ? "" : "s"} • Free-For-All PvP`;
+      ? `${humans} Operator${humans === 1 ? "" : "s"}${botSuffix} • Bot Practice`
+      : `${humans} Operator${humans === 1 ? "" : "s"}${botSuffix} • Free-For-All PvP`;
   }
 }
 

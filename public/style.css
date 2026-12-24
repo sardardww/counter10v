@@ -495,6 +495,81 @@ kbd {
 .tp-roster .tp-row { display: flex; justify-content: space-between; gap: 6px; }
 .tp-roster .tp-kd { color: var(--muted); font-family: var(--mono); font-size: 10.5px; }
 
+/* Shared Room Bot Counter Stepper */
+.bot-ctrl {
+  margin-top: 12px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-radius: 10px;
+  background: rgba(6, 9, 15, 0.58);
+  border: 1px solid var(--border);
+  transition: border-color 150ms var(--ease-out);
+}
+.bot-ctrl.has-bots {
+  border-color: rgba(255, 198, 0, 0.4);
+  background: rgba(255, 198, 0, 0.055);
+}
+.bot-ctrl.pause-bc {
+  margin-top: 10px;
+  margin-bottom: 4px;
+  text-align: left;
+}
+.bc-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.bc-title {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  color: #fff;
+}
+.bc-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.bc-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.bc-val {
+  min-width: 66px;
+  text-align: center;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 13.5px;
+  font-weight: 800;
+  color: #fff;
+}
+.bot-ctrl.has-bots .bc-val { color: var(--t); }
+.bc-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--border-bright);
+  background: rgba(255, 255, 255, 0.07);
+  color: #fff;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+.bc-btn:active { transform: scale(0.94); }
+.bc-btn:disabled { opacity: 0.35; pointer-events: none; }
+@media (hover: hover) and (pointer: fine) {
+  .bc-btn:hover { background: rgba(255, 198, 0, 0.16); border-color: rgba(255, 198, 0, 0.55); color: var(--t); }
+}
+
 /* Primary Deploy Button */
 .play {
   width: 100%;

@@ -101,6 +101,18 @@
         </div>
       </div>
 
+      <div id="lobbyBotsCtrl" class="bot-ctrl" aria-label="Room AI Bots">
+        <div class="bc-info">
+          <span class="bc-title">ADD BOTS</span>
+          <span id="lobbyBotsSub" class="bc-sub">Shared room counter &bull; Max 20</span>
+        </div>
+        <div class="bc-stepper">
+          <button type="button" id="btnLobbyBotMinus" class="bc-btn" aria-label="Remove bot">&minus;</button>
+          <span id="lobbyBotVal" class="bc-val">0 / 20</span>
+          <button type="button" id="btnLobbyBotPlus" class="bc-btn" aria-label="Add bot">+</button>
+        </div>
+      </div>
+
       <button id="btnPlay" class="play">
         <span class="play-main">DEPLOY TO MATCH</span>
         <span class="play-sub" id="playSubHint">CS2 Bomb Defusal &bull; Instant Join</span>
@@ -328,6 +340,17 @@
     <h2>TACTICAL MENU</h2>
     <p id="pauseDesc">The match keeps running while paused.</p>
     <button id="btnResume" class="play small">RESUME MATCH</button>
+    <div id="pauseBotsCtrl" class="bot-ctrl pause-bc" aria-label="Room AI Bots">
+      <div class="bc-info">
+        <span class="bc-title">ADD BOTS</span>
+        <span id="pauseBotsSub" class="bc-sub">Shared room counter &bull; Max 20</span>
+      </div>
+      <div class="bc-stepper">
+        <button type="button" id="btnPauseBotMinus" class="bc-btn" aria-label="Remove bot">&minus;</button>
+        <span id="pauseBotVal" class="bc-val">0 / 20</span>
+        <button type="button" id="btnPauseBotPlus" class="bc-btn" aria-label="Add bot">+</button>
+      </div>
+    </div>
     <button id="btnPauseLoadout" class="ghost big">WEAPON LOADOUT (B)</button>
     <button id="btnPauseMic" class="ghost big">MIC MODE: PUSH-TO-TALK (V / T)</button>
     <button id="btnPauseInvite" class="ghost big">COPY INVITE LINK FOR FRIENDS</button>
