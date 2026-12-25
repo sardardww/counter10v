@@ -71,12 +71,36 @@ export class Effects {
   }
   decal(p, n) {
     const d = this.decals[this.decalIdx++ % this.decals.length];
+    d.material.color.setHex(0xffffff);
+    d.material.opacity = 1;
     d.position.set(p[0] + n[0] * 0.02, p[1] + n[1] * 0.02, p[2] + n[2] * 0.02);
     this.tmp.set(p[0] + n[0], p[1] + n[1], p[2] + n[2]);
     d.lookAt(this.tmp);
     d.rotateZ(Math.random() * 6.28);
     d.scale.setScalar(0.8 + Math.random() * 0.5);
     d.visible = true;
+  }
+
+  blastMark(p, n, scale = 2.2) {
+    const d = this.decals[this.decalIdx++ % this.decals.length];
+    const nx = n[0] || 0, ny = n[1] ?? 1, nz = n[2] || 0;
+    d.material.color.setHex(0x181410);
+    d.material.opacity = 0.85;
+    d.position.set(p[0] + nx * 0.03, p[1] + ny * 0.03, p[2] + nz * 0.03);
+    this.tmp.set(p[0] + nx, p[1] + ny, p[2] + nz);
+    d.lookAt(this.tmp);
+    d.rotateZ(Math.random() * 6.28);
+    d.scale.setScalar(scale * (0.9 + Math.random() * 0.25));
+    d.visible = true;
+    const T = this.tex, r = Math.random;
+    for (let i = 0; i < 8; i++) {
+      const sp = 3 + r() * 8;
+      this.spawn(
+        T.spark, p[0], p[1], p[2],
+        nx * sp + (r() - 0.5) * 6, ny * sp + (r() - 0.2) * 5, nz * sp + (r() - 0.5) * 6,
+        0.28, 0.05, 0.35 + r() * 0.25, 0xffaa33, 14, 1
+      );
+    }
   }
 
   // comic-style hit burst on a player: red for body, gold for headshot

@@ -1270,10 +1270,51 @@ table.lb td.empty { text-align: center; color: var(--subtle); padding: 22px; }
   100% { opacity: 0; transform: translateX(-50%) translateY(-18px); }
 }
 
-#scope { position: absolute; inset: 0; background: radial-gradient(circle at center, transparent 0, transparent min(36vh, 36vw), #000 calc(min(36vh, 36vw) + 2px)); }
-#scope .vline { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: rgba(0,0,0,.9); }
-#scope .hline { position: absolute; top: 50%; left: 0; right: 0; height: 1px; background: rgba(0,0,0,.9); }
-#scope .dot { position: absolute; left: 50%; top: 50%; width: 4px; height: 4px; margin: -2px; border-radius: 50%; background: var(--danger); }
+#scope { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+#scopeSvg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(100vh, 100vw); height: min(100vh, 100vw); }
+.scope-meta {
+  position: absolute;
+  left: 50%;
+  bottom: 11%;
+  transform: translateX(-50%);
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(6, 10, 16, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  color: #e2e8f0;
+  white-space: nowrap;
+}
+#scope[data-kind="sniper"] {
+  background: radial-gradient(circle at center, transparent 0, transparent min(38vh, 38vw), #000 calc(min(38vh, 38vw) + 2px));
+}
+#scope[data-kind="rpg"] {
+  background: radial-gradient(circle at center, rgba(162, 132, 34, 0.08) 0, rgba(96, 86, 20, 0.14) min(35vh, 35vw), #050704 calc(min(36vh, 36vw) + 3px));
+}
+#scope[data-kind="rpg"] .scope-meta { color: #fbbf24; border-color: rgba(251, 191, 36, 0.45); }
+#scope[data-kind="acog"] {
+  background: radial-gradient(circle at center, transparent 0, transparent min(42vh, 42vw), rgba(4, 10, 18, 0.88) calc(min(50vh, 50vw) + 4px));
+}
+#scope[data-kind="acog"] .scope-meta { color: #38bdf8; border-color: rgba(56, 189, 248, 0.4); }
+#scope[data-kind="kobra"] {
+  background: radial-gradient(circle at center, transparent 0, transparent min(46vh, 46vw), rgba(10, 6, 6, 0.56) 100%);
+}
+#scope[data-kind="kobra"] .scope-meta { color: #fb7185; border-color: rgba(251, 113, 133, 0.38); }
+#scope[data-kind="pistol"] {
+  background: radial-gradient(circle at center, transparent 0, transparent 52%, rgba(0, 0, 0, 0.34) 100%);
+}
+#scope[data-kind="pistol"] .scope-meta { color: #fda4af; border-color: rgba(244, 63, 94, 0.35); }
+#scope[data-kind="shotgun"] {
+  background: radial-gradient(circle at center, transparent 0, transparent 48%, rgba(16, 8, 4, 0.42) 100%);
+}
+#scope[data-kind="shotgun"] .scope-meta { color: #fdba74; border-color: rgba(251, 146, 60, 0.45); }
+#scope[data-kind="grenade"] {
+  background: radial-gradient(circle at center, transparent 0, transparent 54%, rgba(6, 18, 8, 0.34) 100%);
+}
+#scope[data-kind="grenade"] .scope-meta { color: #86efac; border-color: rgba(74, 222, 128, 0.4); }
 #hurt { position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, rgba(244,63,94,0) 40%, rgba(244,63,94,.65) 100%); }
 #hurtDirWrap { position: absolute; left: 50%; top: 50%; width: 0; height: 0; }
 #hurtDir { position: absolute; left: -90px; top: -190px; width: 180px; height: 190px; transform-origin: 90px 190px; opacity: 0; }

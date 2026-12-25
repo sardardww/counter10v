@@ -23,25 +23,28 @@ export const WEAPONS = {
     id: "ak47", slot: 1, name: "AK-47", mag: 30, reserve: 90, rpm: 600, auto: true, reload: 2.2, speed: 0.9,
     dmg: 36, hs: 108, armorPen: 0.65, range: 300,
     spreadStand: 0.0022, spreadMove: 0.032, spreadAir: 0.09, spreadPerShot: 0.0042, spreadMax: 0.05, freeShots: 2, crouchMul: 0.55,
+    zoom: [1, 1.5], scopeKind: "kobra", scopeLabel: "KOBRA", hideVM: true, scopedSpread: 0.0009, scopedMove: 0.018, scopedRecoilMul: 0.72,
     recoil: pattern(30, 0.0175, 0.0085, 0.0062, 0.4), recoilRecover: 6.5, kickBack: 0.045, color: 0xffb02e,
   },
   m4a1: {
     id: "m4a1", slot: 2, name: "M4A1", mag: 30, reserve: 90, rpm: 666, auto: true, reload: 2.0, speed: 0.92,
     dmg: 30, hs: 85, armorPen: 0.7, range: 300,
     spreadStand: 0.0018, spreadMove: 0.028, spreadAir: 0.08, spreadPerShot: 0.0026, spreadMax: 0.035, freeShots: 3, crouchMul: 0.55,
+    zoom: [1, 1.75], scopeKind: "acog", scopeLabel: "HOLO-ACOG", hideVM: true, scopedSpread: 0.00065, scopedMove: 0.015, scopedRecoilMul: 0.68,
     recoil: pattern(30, 0.0115, 0.0062, 0.0032, 1.3), recoilRecover: 8, kickBack: 0.03, color: 0xffd35a,
   },
   awp: {
     id: "awp", slot: 3, name: "AWP", mag: 10, reserve: 30, rpm: 43, auto: false, reload: 3.0, speed: 0.8,
     dmg: 115, hs: 300, armorPen: 1.0, range: 400, interval: 1.4,
     spreadStand: 0.045, spreadMove: 0.11, spreadAir: 0.2, spreadPerShot: 0, spreadMax: 0.2, freeShots: 0, crouchMul: 0.7,
-    scopedSpread: 0.0006, scopedMove: 0.07,
-    recoil: [{ p: 0.05, y: 0.004 }], recoilRecover: 4, kickBack: 0.16, zoom: [1, 2.5, 5], color: 0xfff1a0,
+    zoom: [1, 2.5, 5], scopeKind: "sniper", scopeLabel: "SNIPER", hideVM: true, unscopeOnFire: true, scopedSpread: 0.0005, scopedMove: 0.065, scopedRecoilMul: 0.85,
+    recoil: [{ p: 0.05, y: 0.004 }], recoilRecover: 4, kickBack: 0.16, color: 0xfff1a0,
   },
   deagle: {
     id: "deagle", slot: 4, name: "Desert Eagle", mag: 7, reserve: 35, rpm: 250, auto: false, reload: 1.8, speed: 0.96,
     dmg: 52, hs: 130, armorPen: 0.8, range: 300,
     spreadStand: 0.003, spreadMove: 0.04, spreadAir: 0.1, spreadPerShot: 0.014, spreadMax: 0.05, freeShots: 1, crouchMul: 0.6,
+    zoom: [1, 1.4], scopeKind: "pistol", scopeLabel: "REFLEX", hideVM: false, adsPos: [0, -0.145, -0.35], scopedSpread: 0.001, scopedMove: 0.02, scopedRecoilMul: 0.74,
     recoil: [{ p: 0.038, y: 0.006 }], recoilRecover: 7, kickBack: 0.1, color: 0xffcf5a,
   },
   knife: {
@@ -61,52 +64,134 @@ export const WEAPONS = {
     id: "xm1014", slot: 7, name: "XM1014 Shotgun", mag: 7, reserve: 28, rpm: 240, auto: true, reload: 2.6, speed: 0.92,
     dmg: 18, hs: 40, armorPen: 0.6, range: 60, pellets: 8, pelletSpread: 0.055, falloff: [6, 30],
     spreadStand: 0.01, spreadMove: 0.03, spreadAir: 0.08, spreadPerShot: 0, spreadMax: 0.03, freeShots: 0, crouchMul: 0.8,
+    zoom: [1, 1.3], scopeKind: "shotgun", scopeLabel: "FULL CHOKE", hideVM: false, adsPos: [0, -0.145, -0.36], scopedSpread: 0.004, scopedMove: 0.018, scopedPelletSpread: 0.034, scopedRecoilMul: 0.78,
     recoil: [{ p: 0.045, y: 0.006 }], recoilRecover: 6, kickBack: 0.12, color: 0xffb060,
   },
   rpg: {
     id: "rpg", slot: 8, name: "RPG-7", mag: 1, reserve: 3, rpm: 30, auto: false, reload: 2.6, speed: 0.82,
-    dmg: 170, hs: 170, armorPen: 1, range: 0, projectile: "rpg", noFlash: false,
+    dmg: 175, hs: 175, armorPen: 1, range: 0, projectile: "rpg", noFlash: false,
     spreadStand: 0, spreadMove: 0, spreadAir: 0.02, spreadPerShot: 0, spreadMax: 0.02, freeShots: 0, crouchMul: 1,
+    zoom: [1, 1.85], scopeKind: "rpg", scopeLabel: "PGO-7 OPTIC", hideVM: true, scopedSpread: 0, scopedMove: 0.005, scopedRecoilMul: 0.85,
     recoil: [{ p: 0.06, y: 0 }], recoilRecover: 4, kickBack: 0.2, color: 0xff7a1f,
   },
   frag: {
     id: "frag", slot: 9, name: "Frag Grenade", mag: 1, reserve: 1, rpm: 50, auto: false, reload: 0.9, speed: 1.0,
-    dmg: 135, hs: 135, armorPen: 1, range: 0, projectile: "frag", noFlash: true,
+    dmg: 140, hs: 140, armorPen: 1, range: 0, projectile: "frag", noFlash: true,
     spreadStand: 0, spreadMove: 0, spreadAir: 0, spreadPerShot: 0, spreadMax: 0, freeShots: 0, crouchMul: 1,
+    zoom: [1, 1.2], scopeKind: "grenade", scopeLabel: "ARC SIGHT", hideVM: false, adsPos: [0.06, -0.155, -0.36], scopedSpread: 0, scopedMove: 0, scopedRecoilMul: 1,
     recoil: [{ p: 0, y: 0 }], recoilRecover: 8, kickBack: 0.05, color: 0x6b8e23,
   },
 };
 for (const w of Object.values(WEAPONS)) if (!w.interval) w.interval = 60 / w.rpm;
 
 export const PROJ = {
-  rpg:  { speed: 42, grav: 3,  radius: 6.5, dmg: 170, fuse: 4.0, bounce: false },
-  frag: { speed: 19, grav: 22, radius: 6.0, dmg: 135, fuse: 1.8, bounce: true },
+  rpg:  { speed: 26, maxSpeed: 58, accel: 68, grav: 3.8, drag: 0,    radius: 6.8, bodyR: 0.08, dmg: 175, knock: 12.5, fuse: 4.5, bounce: false },
+  frag: { speed: 21, upBoost: 2.6,            grav: 21,  drag: 0.28, radius: 6.4, bodyR: 0.11, dmg: 140, knock: 9.5,  fuse: 2.0, bounce: true },
 };
 
-// Mutates pr {k,x,y,z,vx,vy,vz}; returns true if it must explode on impact (rpg)
-export function stepProjectile(pr, dt, rayWorld) {
+export function calcProjLaunch(k, px, eyeY, pz, dir, pvx = 0, pvz = 0) {
+  const def = PROJ[k];
+  const inherit = k === "frag" ? 0.38 : 0.1;
+  return {
+    k,
+    x: px + dir[0] * 0.6,
+    y: eyeY + dir[1] * 0.6 - 0.08,
+    z: pz + dir[2] * 0.6,
+    vx: dir[0] * def.speed + pvx * inherit,
+    vy: dir[1] * def.speed + (def.upBoost || 0),
+    vz: dir[2] * def.speed + pvz * inherit,
+    nx: 0, ny: 1, nz: 0,
+  };
+}
+
+// Mutates pr {k,x,y,z,vx,vy,vz,nx,ny,nz}; returns true when an RPG impacts.
+export function stepProjectile(pr, dt, rayWorld, onBounce) {
   const def = PROJ[pr.k];
-  pr.vy -= def.grav * dt;
-  const sx = pr.vx * dt, sy = pr.vy * dt, sz = pr.vz * dt;
-  const len = Math.hypot(sx, sy, sz);
-  if (len > 1e-6) {
-    const ux = sx / len, uy = sy / len, uz = sz / len;
-    const hit = rayWorld(pr.x, pr.y, pr.z, ux, uy, uz, len + 0.05);
-    if (hit && hit.t <= len + 0.05) {
-      if (!def.bounce) { pr.x += ux * hit.t; pr.y += uy * hit.t; pr.z += uz * hit.t; return true; }
-      const t = Math.max(0, hit.t - 0.04);
-      pr.x += ux * t; pr.y += uy * t; pr.z += uz * t;
-      const dot = pr.vx * hit.nx + pr.vy * hit.ny + pr.vz * hit.nz;
-      pr.vx = (pr.vx - 2 * dot * hit.nx) * 0.45;
-      pr.vy = (pr.vy - 2 * dot * hit.ny) * 0.45;
-      pr.vz = (pr.vz - 2 * dot * hit.nz) * 0.45;
-      if (hit.ny > 0.6 && Math.abs(pr.vy) < 1.2) { pr.vy = 0; pr.vx *= 0.8; pr.vz *= 0.8; }
-      if (pr.y < 0.05) pr.y = 0.05;
-      return false;
+  // Rocket motor acceleration (RPG-7 ramps from launch speed up to maxSpeed)
+  if (def.accel) {
+    const sp = Math.hypot(pr.vx, pr.vy, pr.vz);
+    if (sp > 1e-4 && sp < def.maxSpeed) {
+      const s = Math.min(def.maxSpeed, sp + def.accel * dt) / sp;
+      pr.vx *= s; pr.vy *= s; pr.vz *= s;
     }
   }
-  pr.x += sx; pr.y += sy; pr.z += sz;
-  if (pr.y < 0.05) { pr.y = 0.05; if (!def.bounce) return true; pr.vy = 0; }
+  // Air drag + gravity
+  if (def.drag) {
+    const dMul = Math.max(0, 1 - def.drag * dt);
+    pr.vx *= dMul; pr.vy *= dMul; pr.vz *= dMul;
+  }
+  pr.vy -= def.grav * dt;
+
+  const rPad = def.bodyR || 0.08;
+  let rem = dt;
+  for (let iter = 0; iter < 3 && rem > 1e-5; iter++) {
+    const sx = pr.vx * rem, sy = pr.vy * rem, sz = pr.vz * rem;
+    const len = Math.hypot(sx, sy, sz);
+    if (len > 1e-6) {
+      const ux = sx / len, uy = sy / len, uz = sz / len;
+      const hit = rayWorld(pr.x, pr.y, pr.z, ux, uy, uz, len + rPad);
+      if (hit && hit.t <= len + rPad) {
+        if (!def.bounce) {
+          const adv = Math.max(0, hit.t - 0.02);
+          pr.x += ux * adv + hit.nx * 0.18;
+          pr.y += uy * adv + hit.ny * 0.18;
+          pr.z += uz * adv + hit.nz * 0.18;
+          pr.nx = hit.nx; pr.ny = hit.ny; pr.nz = hit.nz;
+          pr.hitKind = hit.kind || "stone";
+          return true;
+        }
+        const travel = Math.max(0, hit.t - rPad);
+        pr.x += ux * travel + hit.nx * 0.015;
+        pr.y += uy * travel + hit.ny * 0.015;
+        pr.z += uz * travel + hit.nz * 0.015;
+        rem *= Math.max(0, 1 - travel / len);
+        const vn = pr.vx * hit.nx + pr.vy * hit.ny + pr.vz * hit.nz;
+        if (vn < 0) {
+          const imp = -vn;
+          const tx = pr.vx - vn * hit.nx;
+          const ty = pr.vy - vn * hit.ny;
+          const tz = pr.vz - vn * hit.nz;
+          let rest = 0.50, tang = 0.82;
+          if (Math.abs(hit.ny) < 0.5) { rest = 0.60; tang = 0.86; }
+          else if (hit.kind === "sand") { rest = 0.38; tang = 0.76; }
+          else if (hit.kind === "wood") { rest = 0.46; tang = 0.80; }
+          let nvn = -vn * rest;
+          if (hit.ny > 0.6 && nvn < 0.65) {
+            nvn = 0;
+            tang *= Math.max(0.5, 1 - 3.5 * dt);
+          }
+          pr.vx = tx * tang + hit.nx * nvn;
+          pr.vy = ty * tang + hit.ny * nvn;
+          pr.vz = tz * tang + hit.nz * nvn;
+          if (hit.ny > 0.6 && Math.hypot(pr.vx, pr.vy, pr.vz) < 0.18) {
+            pr.vx = pr.vy = pr.vz = 0;
+            rem = 0;
+          }
+          if (onBounce && imp > 1.35) onBounce(imp, hit.kind || "stone", pr.x, pr.y, pr.z);
+        } else {
+          pr.x += sx; pr.y += sy; pr.z += sz;
+          rem = 0;
+        }
+        continue;
+      }
+    }
+    pr.x += sx; pr.y += sy; pr.z += sz;
+    rem = 0;
+  }
+
+  const minY = def.bounce ? (def.bodyR || 0.11) : 0.05;
+  if (pr.y < minY) {
+    pr.y = minY;
+    if (!def.bounce) {
+      pr.nx = 0; pr.ny = 1; pr.nz = 0; pr.hitKind = "sand";
+      return true;
+    }
+    if (pr.vy < -1.35 && onBounce) onBounce(-pr.vy, "sand", pr.x, pr.y, pr.z);
+    if (pr.vy < -0.65) pr.vy = -pr.vy * 0.38;
+    else pr.vy = 0;
+    const f = Math.max(0, 1 - 4 * dt);
+    pr.vx *= f; pr.vz *= f;
+  }
   return false;
 }
 
@@ -286,8 +371,11 @@ export function buildGunModel(THREE, id) {
     muzzleZ = -0.85;
   } else if (id === "rpg") {
     g.add(mkCyl(THREE, 0.055, 1.0, 0x4b5320, 0, 0.02, -0.25, 10));
-    g.add(mkBox(THREE, 0.13, 0.13, 0.18, 0x6b4a2a, 0, 0.02, -0.84));
-    g.add(mkBox(THREE, 0.08, 0.08, 0.1, 0x5a3d22, 0, 0.02, -0.98));
+    const warhead = new THREE.Group();
+    warhead.add(mkBox(THREE, 0.13, 0.13, 0.18, 0x6b4a2a, 0, 0.02, -0.84));
+    warhead.add(mkBox(THREE, 0.08, 0.08, 0.1, 0x5a3d22, 0, 0.02, -0.98));
+    warhead.add(mkBox(THREE, 0.03, 0.03, 0.07, 0xb8b8b0, 0, 0.02, -1.06, { noOutline: true }));
+    g.add(warhead); parts.warhead = warhead;
     g.add(mkBox(THREE, 0.04, 0.12, 0.05, DARK, 0, -0.08, 0.0, { rx: 0.2 }));
     g.add(mkBox(THREE, 0.04, 0.12, 0.05, DARK, 0, -0.08, -0.3, { rx: 0.2 }));
     g.add(mkBox(THREE, 0.02, 0.05, 0.03, DARK, 0.05, 0.1, -0.4));
@@ -329,6 +417,7 @@ export class ViewModel {
     this.drawT = 1;
     this.slashT = -1; this.slashKind = "slash"; this.slashDur = 0.3;
     this.flashT = 0;
+    this.adsT = 0;
     const skin = 0xf0c090;
     for (const id of WEAPON_ORDER) {
       const holder = new THREE.Group();
@@ -371,7 +460,7 @@ export class ViewModel {
     this.current = this.models[id];
     this.current.visible = true;
     this.drawT = 0;
-    this.reloadT = -1; this.slashT = -1;
+    this.reloadT = -1; this.slashT = -1; this.adsT = 0;
   }
   setVisible(v) { this.root.visible = v; }
   fire(weapon) {
@@ -391,23 +480,31 @@ export class ViewModel {
   update(dt, s) {
     const T = this.THREE;
     this.t += dt;
+    this.adsT += ((s.ads ? 1 : 0) - this.adsT) * Math.min(1, dt * 18);
+    const steady = 1 - 0.78 * this.adsT;
     const sp = Math.min(1, s.speed / 7);
     if (s.onGround) this.bob += dt * (6 + sp * 8) * (s.crouch ? 0.7 : 1) * (sp > 0.05 ? 1 : 0.25);
-    const bobAmt = (s.onGround ? 1 : 0.2) * (0.004 + sp * 0.012);
+    const bobAmt = (s.onGround ? 1 : 0.2) * (0.004 + sp * 0.012) * steady;
     const bx = Math.sin(this.bob) * bobAmt;
     const by = Math.abs(Math.cos(this.bob)) * bobAmt * 0.9;
 
     // sway follows mouse movement
     this.swayX += (-s.lookDX * 0.0006 - this.swayX) * Math.min(1, dt * 10);
     this.swayY += (s.lookDY * 0.0006 - this.swayY) * Math.min(1, dt * 10);
-    const swx = Math.max(-0.05, Math.min(0.05, this.swayX)), swy = Math.max(-0.05, Math.min(0.05, this.swayY));
+    const swx = Math.max(-0.05, Math.min(0.05, this.swayX)) * steady;
+    const swy = Math.max(-0.05, Math.min(0.05, this.swayY)) * steady;
 
     this.kick += (0 - this.kick) * Math.min(1, dt * 14);
     this.kickRot += (0 - this.kickRot) * Math.min(1, dt * 12);
 
-    let px = 0.2 + bx + swx, py = -0.2 + by + swy - (s.crouch ? 0.01 : 0), pz = -0.42 + this.kick;
+    const adsPos = s.adsPos || [0.02, -0.13, -0.34];
+    const hipX = 0.2, hipY = -0.2 - (s.crouch ? 0.01 : 0), hipZ = -0.42;
+    const adsBlend = (this.reloadT >= 0 || this.drawT < 1) ? 0 : this.adsT;
+    let px = hipX + (adsPos[0] - hipX) * adsBlend + bx + swx;
+    let py = hipY + (adsPos[1] - hipY) * adsBlend + by + swy;
+    let pz = hipZ + (adsPos[2] - hipZ) * adsBlend + this.kick;
     let rx = this.kickRot, ry = 0, rz = 0;
-    if (s.airborne) { py += 0.012; }
+    if (s.airborne) { py += 0.012 * steady; }
 
     // draw animation
     if (this.drawT < 1) {
@@ -425,6 +522,11 @@ export class ViewModel {
       if (mag) mag.position.y = -0.14 - (k > 0.3 && k < 0.5 ? Math.sin((k - 0.3) / 0.2 * Math.PI) * 0.18 : 0);
       if (this.reloadT >= this.reloadDur) this.reloadT = -1;
     }
+    // Toggle RPG warhead visibility based on loaded mag / reload progress
+    const warhead = this.current && this.current.userData.gun.parts.warhead;
+    if (warhead) {
+      warhead.visible = (s.mag ?? 1) > 0 || (this.reloadT >= 0 && this.reloadT / this.reloadDur > 0.55);
+    }
     // knife swing
     if (this.slashT >= 0) {
       this.slashT += dt;
@@ -434,8 +536,8 @@ export class ViewModel {
       else { pz -= s2 * 0.45; py += s2 * 0.05; rx -= s2 * 0.25; }
       if (k >= 1) this.slashT = -1;
     }
-    // scope hides the model
-    this.root.visible = !s.hidden;
+    // scope hides the model when optic uses full-screen overlay
+    this.root.visible = !(s.hidden || (s.hideScoped && this.adsT > 0.55));
 
     // muzzle flash timer
     if (this.flashT > 0) {

@@ -109,8 +109,9 @@ export class AudioEngine {
         this._noise(o, { dur: 0.04, vol: 0.8, ftype: "highpass", f0: 3000 });
         break;
       case "rpg":
-        this._noise(o, { dur: 0.5, vol: 0.9, ftype: "bandpass", f0: 400, f1: 1800, q: 0.9, attack: 0.02 });
-        this._tone(o, { type: "sawtooth", f0: 90, f1: 40, dur: 0.25, vol: 0.6 });
+        this._tone(o, { type: "sawtooth", f0: 110, f1: 36, dur: 0.32, vol: 0.85 });
+        this._noise(o, { dur: 0.14, vol: 1.0, ftype: "lowpass", f0: 1100, f1: 280, q: 0.7 });
+        this._noise(o, { dur: 0.72, vol: 0.85, ftype: "bandpass", f0: 360, f1: 1600, q: 0.85, attack: 0.03, delay: 0.04 });
         break;
       case "frag":
         this._noise(o, { dur: 0.18, vol: 0.45, ftype: "bandpass", f0: 900, f1: 2400, q: 1.2, attack: 0.03 });
@@ -121,6 +122,17 @@ export class AudioEngine {
         this._noise(o, { dur: 0.12, vol: 0.4, ftype: "bandpass", f0: 2600, f1: 600, q: 1.6, delay: 0.1 });
         break;
     }
+  }
+  grenadeBounce(vol = 0.4, pan = 0, kind = "stone") {
+    if (!this.ctx || vol < 0.02) return;
+    const t = this.ctx.currentTime;
+    if (this._lastGB && t - this._lastGB < 0.07) return;
+    this._lastGB = t;
+    const o = this._out(Math.min(1, vol), pan);
+    const pitch = kind === "sand" ? 0.72 : kind === "wood" ? 0.85 : 1.0;
+    this._tone(o, { type: "triangle", f0: 2400 * pitch, f1: 1500 * pitch, dur: 0.055, vol: 0.45 });
+    this._tone(o, { type: "square", f0: 3600 * pitch, f1: 2200 * pitch, dur: 0.028, vol: 0.18 });
+    this._noise(o, { dur: 0.04, vol: 0.45, ftype: "bandpass", f0: 1200 * pitch, q: 1.1 });
   }
   knifeHit(vol = 1, pan = 0) {
     if (!this.ctx) return;

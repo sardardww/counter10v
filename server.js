@@ -942,23 +942,22 @@ function fireBullet(shooter, dir, weaponId, pelletIdx = 0) {
   }
 }
 
-function spawnProjectile(p, dir, k) {
+function spawnProjectile(p, dir, k, opt) {
   const def = PROJLIB.PROJ[k];
   const room = p.room;
   const t = now();
-  const eye = eyeOf(p);
+  const launch = PROJLIB.calcProjLaunch(
+    k, p.x, p.y + eyeOf(p), p.z, dir,
+    opt ? opt.pvx : 0, opt ? opt.pvz : 0
+  );
   const pr = {
     id: room.nextProjId++,
-    k,
+    ...launch,
     owner: p,
-    x: p.x + dir[0] * 0.6,
-    y: p.y + eye + dir[1] * 0.6 - 0.1,
-    z: p.z + dir[2] * 0.6,
-    vx: dir[0] * def.speed,
-    vy: dir[1] * def.speed + (k === "frag" ? 3 : 0),
-    vz: dir[2] * def.speed,
     born: t,
     fuseAt: t + def.fuse * 1000,
+    directId: 0,
+    bonked: new Set(),
   };
   room.projectiles.push(pr);
   io.to(room.key).emit("proj", {
@@ -973,17 +972,49 @@ function explodeProjectile(room, pr) {
   const def = PROJLIB.PROJ[pr.k];
   const ML = mapFor(room);
   const t = now();
-  io.to(room.key).emit("boom", { id: pr.id, k: pr.k, x: round2(pr.x), y: round2(pr.y), z: round2(pr.z) });
   const owner = pr.owner && room.players.get(pr.owner.id) === pr.owner ? pr.owner : null;
+  const nx = pr.nx || 0, ny = pr.ny ?? 1, nz = pr.nz || 0;
+  io.to(room.key).emit("boom", {
+    id: pr.id, k: pr.k, a: owner ? owner.id : 0, t: owner ? owner.team : "",
+    x: round2(pr.x), y: round2(pr.y), z: round2(pr.z),
+    nx: round2(nx), ny: round2(ny), nz: round2(nz),
+  });
+  // Alert nearby enemy bots to the explosion sound
+  for (const b of room.players.values()) {
+    if (!b.bot || !b.alive || !b.ai) continue;
+    if (owner && b !== owner && isSameTeam(owner, b)) continue;
+    if (Math.hypot(b.x - pr.x, b.z - pr.z) < 48 && !b.ai.target) {
+      b.ai.heard = { x: pr.x, y: pr.y, z: pr.z, t };
+    }
+  }
+  const knockR = def.radius * 1.15;
   for (const v of [...room.players.values()]) {
     if (!v.alive || v.protUntil > t) continue;
     if (owner && v !== owner && isSameTeam(owner, v)) continue;
-    const d = Math.hypot(v.x - pr.x, v.y + 0.9 - pr.y, v.z - pr.z);
-    if (d > def.radius) continue;
-    if (!ML.lineOfSight(pr.x, pr.y + 0.3, pr.z, v.x, v.y + 1.0, v.z) &&
-        !ML.lineOfSight(pr.x, pr.y + 0.3, pr.z, v.x, v.y + 1.6, v.z)) continue;
-    let dmg = Math.round(def.dmg * (1 - d / def.radius));
-    if (v === owner) dmg = Math.round(dmg * 0.5);
+    const dx = v.x - pr.x, dy = v.y + 0.9 - pr.y, dz = v.z - pr.z;
+    const d = Math.hypot(dx, dy, dz);
+    if (d <= knockR) {
+      // Allow blast knockback / rocket-jumping without anti-speedhack rubber-banding
+      v.budget = Math.max(v.budget, 7.5);
+      if (v.bot) {
+        const kf = (1 - d / knockR) * (def.knock || 10);
+        const dl = d || 1;
+        v.vx += (dx / dl) * kf * 0.7;
+        v.vz += (dz / dl) * kf * 0.7;
+        v.vy = Math.max(v.vy, 3.2 * (1 - d / knockR));
+        v.onGround = false;
+      }
+    }
+    let dmg = 0;
+    if (v.id === pr.directId) {
+      dmg = def.dmg;
+    } else if (d <= def.radius) {
+      if (ML.lineOfSight(pr.x, pr.y + 0.25, pr.z, v.x, v.y + 1.0, v.z) ||
+          ML.lineOfSight(pr.x, pr.y + 0.25, pr.z, v.x, v.y + 1.6, v.z)) {
+        dmg = Math.round(def.dmg * Math.pow(1 - d / def.radius, 0.85));
+      }
+    }
+    if (v === owner) dmg = Math.round(dmg * 0.42);
     if (dmg > 0) applyDamage(v, owner, dmg, false, pr.k, d);
   }
 }
@@ -993,18 +1024,69 @@ function stepProjectiles(room, dt, t) {
   const ML = mapFor(room);
   for (let i = room.projectiles.length - 1; i >= 0; i--) {
     const pr = room.projectiles[i];
+    const ox = pr.x, oy = pr.y, oz = pr.z;
     let boom = PROJLIB.stepProjectile(pr, dt, ML.rayWorld) || t >= pr.fuseAt;
-    if (!boom && pr.k === "rpg") {
+    const sx = pr.x - ox, sy = pr.y - oy, sz = pr.z - oz;
+    const segLen = Math.hypot(sx, sy, sz);
+    const ux = segLen > 1e-4 ? sx / segLen : 0;
+    const uy = segLen > 1e-4 ? sy / segLen : 0;
+    const uz = segLen > 1e-4 ? sz / segLen : 0;
+
+    if (pr.k === "rpg") {
+      let bestT = segLen + 1;
+      let hitV = null;
       for (const v of room.players.values()) {
-        if (!v.alive || v === pr.owner || (pr.owner && isSameTeam(pr.owner, v))) continue;
-        if (Math.abs(v.x - pr.x) < 0.55 && Math.abs(v.z - pr.z) < 0.55 && pr.y >= v.y && pr.y <= v.y + 1.9) { boom = true; break; }
+        if (!v.alive || v === pr.owner || v.protUntil > t) continue;
+        if (pr.owner && isSameTeam(pr.owner, v)) continue;
+        const h = v.crouch ? 1.25 : 1.88;
+        const bMin = [v.x - 0.48, v.y, v.z - 0.48];
+        const bMax = [v.x + 0.48, v.y + h, v.z + 0.48];
+        const inside = ox >= bMin[0] && ox <= bMax[0] && oy >= bMin[1] && oy <= bMax[1] && oz >= bMin[2] && oz <= bMax[2];
+        const th = inside ? 0 : (segLen > 1e-4 ? rayAABB(ox, oy, oz, ux, uy, uz, bMin, bMax, segLen) : null);
+        if (th !== null && th < bestT) { bestT = th; hitV = v; }
+      }
+      if (hitV) {
+        pr.x = ox + ux * bestT;
+        pr.y = oy + uy * bestT;
+        pr.z = oz + uz * bestT;
+        pr.directId = hitV.id;
+        pr.nx = 0; pr.ny = 1; pr.nz = 0;
+        boom = true;
+      }
+    } else if (!boom && pr.k === "frag" && segLen > 1e-4) {
+      for (const v of room.players.values()) {
+        if (!v.alive || v === pr.owner || v.protUntil > t || pr.bonked.has(v.id)) continue;
+        if (pr.owner && isSameTeam(pr.owner, v)) continue;
+        const h = v.crouch ? 1.25 : 1.88;
+        const bMin = [v.x - 0.48, v.y, v.z - 0.48];
+        const bMax = [v.x + 0.48, v.y + h, v.z + 0.48];
+        const th = rayAABB(ox, oy, oz, ux, uy, uz, bMin, bMax, segLen);
+        if (th !== null) {
+          pr.bonked.add(v.id);
+          const owner = pr.owner && room.players.get(pr.owner.id) === pr.owner ? pr.owner : null;
+          applyDamage(v, owner, 4, false, "frag", Math.hypot(v.x - ox, v.z - oz));
+          const bt = Math.max(0, th - 0.14);
+          pr.x = ox + ux * bt;
+          pr.y = oy + uy * bt;
+          pr.z = oz + uz * bt;
+          pr.vx *= -0.35;
+          pr.vz *= -0.35;
+          pr.vy = Math.min(pr.vy, 1.5);
+          io.to(room.key).emit("proj:sync", {
+            id: pr.id,
+            x: round2(pr.x), y: round2(pr.y), z: round2(pr.z),
+            vx: round2(pr.vx), vy: round2(pr.vy), vz: round2(pr.vz),
+          });
+          break;
+        }
       }
     }
+
     if (boom) { room.projectiles.splice(i, 1); explodeProjectile(room, pr); }
   }
 }
 
-function tryShoot(p, dir) {
+function tryShoot(p, dir, opt) {
   const t = now();
   if (!p.alive || !canFightInRoom(p.room)) return false;
   if (p.mode === "bomb" && p.room.bomb.defusing && p.room.bomb.defusing.id === p.id) {
@@ -1024,12 +1106,13 @@ function tryShoot(p, dir) {
   p.nextFire = Math.max(t, p.nextFire) + wdef.interval * 1000;
   cancelProtection(p);
   if (wdef.projectile) {
-    spawnProjectile(p, dir, wdef.projectile);
+    spawnProjectile(p, dir, wdef.projectile, opt);
   } else if (wdef.pellets) {
+    const pSpread = (opt && opt.zoomed && wdef.scopedPelletSpread) ? wdef.scopedPelletSpread : wdef.pelletSpread;
     for (let i = 0; i < wdef.pellets; i++) {
-      const dx = dir[0] + gaussish() * wdef.pelletSpread;
-      const dy = dir[1] + gaussish() * wdef.pelletSpread * 0.7;
-      const dz = dir[2] + gaussish() * wdef.pelletSpread;
+      const dx = dir[0] + gaussish() * pSpread;
+      const dy = dir[1] + gaussish() * pSpread * 0.7;
+      const dz = dir[2] + gaussish() * pSpread;
       const l = Math.hypot(dx, dy, dz) || 1;
       fireBullet(p, [dx / l, dy / l, dz / l], p.wep, i);
     }
@@ -1876,7 +1959,12 @@ function onConnection(sock) {
     let dx = num(d.dx), dy = num(d.dy), dz = num(d.dz);
     const l = Math.hypot(dx, dy, dz);
     if (l < 0.5) return;
-    tryShoot(p, [dx / l, dy / l, dz / l]);
+    const opt = {
+      zoomed: !!(d && d.z),
+      pvx: clamp(num(d.vx), -8.5, 8.5),
+      pvz: clamp(num(d.vz), -8.5, 8.5),
+    };
+    tryShoot(p, [dx / l, dy / l, dz / l], opt);
   });
   sock.on("melee", (d) => { if (p && d) doMelee(p, d.kind === "stab" ? "stab" : "slash"); });
   sock.on("reload", () => { if (p) startReload(p); });

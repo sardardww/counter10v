@@ -11,7 +11,7 @@ import { createTextures } from "./textures.js";
 import { AudioEngine } from "./audio.js";
 import * as DUST_MAP from "./map.js";
 import * as AIM_MAP from "./map1v1.js";
-import { WEAPONS, WEAPON_ORDER, PROJ, stepProjectile, SKINS, RANKS, rankIndex, WEAPON_ICONS, HEADSHOT_ICON, buildGunModel, ViewModel } from "./weapons.js";
+import { WEAPONS, WEAPON_ORDER, PROJ, calcProjLaunch, stepProjectile, SKINS, RANKS, rankIndex, WEAPON_ICONS, HEADSHOT_ICON, buildGunModel, ViewModel } from "./weapons.js";
 import { Effects } from "./effects.js";
 import { createPlayerModel } from "./models.js";
 import { VoiceChat } from "./voice.js";
@@ -135,29 +135,106 @@ aimMapBuilt.group.visible = false;
 
 const projs = new Map();
 const projAssets = {
-  rocketBodyGeo: new THREE.CylinderGeometry(0.06, 0.06, 0.6, 8),
-  rocketTipGeo: new THREE.ConeGeometry(0.07, 0.18, 8),
+  rocketBodyGeo: new THREE.CylinderGeometry(0.055, 0.055, 0.62, 8),
+  rocketTipGeo: new THREE.ConeGeometry(0.075, 0.22, 8),
+  rocketFinGeo: new THREE.BoxGeometry(0.24, 0.015, 0.14),
+  rocketJetGeo: new THREE.ConeGeometry(0.05, 0.26, 6),
   rocketBodyMat: new THREE.MeshLambertMaterial({ color: 0x556b2f }),
   rocketTipMat: new THREE.MeshLambertMaterial({ color: 0x6b4a2a }),
-  grenGeo: new THREE.SphereGeometry(0.1, 10, 8),
+  rocketFinMat: new THREE.MeshLambertMaterial({ color: 0x2b2f26 }),
+  rocketJetMat: new THREE.MeshBasicMaterial({ color: 0xffaa33, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }),
+  grenGeo: new THREE.SphereGeometry(0.11, 10, 8),
+  grenCapGeo: new THREE.CylinderGeometry(0.04, 0.045, 0.06, 8),
   grenMat: new THREE.MeshLambertMaterial({ color: 0x3d4a2a }),
+  grenCapMat: new THREE.MeshLambertMaterial({ color: 0x26292e }),
+  grenLedMat: new THREE.SpriteMaterial({ map: tex.sun, color: 0xff2a1f, transparent: true, opacity: 0.95, depthWrite: false, blending: THREE.AdditiveBlending }),
 };
 projAssets.rocketBodyGeo.rotateX(Math.PI / 2);
 projAssets.rocketTipGeo.rotateX(-Math.PI / 2);
+projAssets.rocketJetGeo.rotateX(Math.PI / 2);
+const _rollAxis = new THREE.Vector3();
 function makeProjMesh(k) {
   if (k === "rpg") {
     const g = new THREE.Group();
+    const spin = new THREE.Group();
     const b = new THREE.Mesh(projAssets.rocketBodyGeo, projAssets.rocketBodyMat);
     const t = new THREE.Mesh(projAssets.rocketTipGeo, projAssets.rocketTipMat);
-    t.position.z = -0.38;
-    g.add(b, t);
+    t.position.z = -0.4;
+    const f1 = new THREE.Mesh(projAssets.rocketFinGeo, projAssets.rocketFinMat);
+    f1.position.z = 0.24;
+    const f2 = new THREE.Mesh(projAssets.rocketFinGeo, projAssets.rocketFinMat);
+    f2.position.z = 0.24;
+    f2.rotation.z = Math.PI / 2;
+    const jet = new THREE.Mesh(projAssets.rocketJetGeo, projAssets.rocketJetMat);
+    jet.position.z = 0.44;
+    spin.add(b, t, f1, f2, jet);
+    g.add(spin);
+    g.userData.spin = spin;
+    g.userData.jet = jet;
     return g;
   }
-  return new THREE.Mesh(projAssets.grenGeo, projAssets.grenMat);
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(projAssets.grenGeo, projAssets.grenMat);
+  const cap = new THREE.Mesh(projAssets.grenCapGeo, projAssets.grenCapMat);
+  cap.position.y = 0.11;
+  const led = new THREE.Sprite(projAssets.grenLedMat.clone());
+  led.scale.setScalar(0.28);
+  led.position.y = 0.16;
+  g.add(body, cap, led);
+  g.userData.led = led;
+  return g;
 }
+
+// Zero-allocation 3D Frag Grenade Trajectory Preview (shown when scoped with Frag)
+const ARC_STEPS = 30;
+const grenArcPos = new Float32Array((ARC_STEPS + 1) * 3);
+const grenArcGeo = new THREE.BufferGeometry();
+grenArcGeo.setAttribute("position", new THREE.BufferAttribute(grenArcPos, 3));
+const grenArcLine = new THREE.Line(
+  grenArcGeo,
+  new THREE.LineBasicMaterial({ color: 0x4ade80, transparent: true, opacity: 0.72, depthWrite: false })
+);
+grenArcLine.frustumCulled = false;
+grenArcLine.visible = false;
+scene.add(grenArcLine);
+
+const grenLandRing = new THREE.Mesh(
+  new THREE.RingGeometry(0.18, 0.34, 24),
+  new THREE.MeshBasicMaterial({ color: 0x4ade80, side: THREE.DoubleSide, transparent: true, opacity: 0.85, depthWrite: false })
+);
+grenLandRing.rotation.x = -Math.PI / 2;
+grenLandRing.visible = false;
+scene.add(grenLandRing);
+
+const _arcDir = new THREE.Vector3();
+function updateGrenadeArc() {
+  const show = S.playing && S.joined && P.alive && P.wep === "frag" && isScoped() && !P.reloading && P.ammo.frag && P.ammo.frag.mag > 0;
+  if (!show) {
+    grenArcLine.visible = false;
+    grenLandRing.visible = false;
+    return;
+  }
+  const eyeY = P.y + lerp(MAP.EYE_STAND, MAP.EYE_CROUCH, P.crouchT);
+  camera.getWorldDirection(_arcDir);
+  const sim = calcProjLaunch("frag", P.x, eyeY, P.z, [_arcDir.x, _arcDir.y, _arcDir.z], P.vx, P.vz);
+  const attr = grenArcGeo.attributes.position;
+  attr.setXYZ(0, sim.x, sim.y, sim.z);
+  const simDt = PROJ.frag.fuse / ARC_STEPS;
+  for (let i = 1; i <= ARC_STEPS; i++) {
+    stepProjectile(sim, simDt, MAP.rayWorld);
+    attr.setXYZ(i, sim.x, sim.y, sim.z);
+  }
+  attr.needsUpdate = true;
+  grenArcLine.visible = true;
+  grenLandRing.position.set(sim.x, Math.max(0.05, sim.y) + 0.04, sim.z);
+  grenLandRing.visible = true;
+}
+
 function clearProjectiles() {
   for (const e of projs.values()) scene.remove(e.mesh);
   projs.clear();
+  grenArcLine.visible = false;
+  grenLandRing.visible = false;
 }
 function updateProjectiles(dt) {
   for (const [id, e] of projs) {
@@ -168,7 +245,13 @@ function updateProjectiles(dt) {
       continue;
     }
     if (e.dead) { e.mesh.visible = false; continue; }
-    if (stepProjectile(e, dt, MAP.rayWorld)) {
+    const hit = stepProjectile(e, dt, MAP.rayWorld, (imp, kind, bx, by, bz) => {
+      const sp = spatialFor(bx, by, bz, 14);
+      const vol = clamp((imp / 14) * sp.vol, 0, 0.85);
+      if (vol > 0.03) audio.grenadeBounce(vol, sp.pan, kind);
+      fx.spawn(tex.puff, bx, by, bz, (Math.random() - 0.5) * 1.2, 0.7, (Math.random() - 0.5) * 1.2, 0.14, 0.42, 0.3, kind === "sand" ? 0xe0c088 : 0xc8bca8, -0.3, 0.45);
+    });
+    if (hit) {
       e.dead = true;
       e.mesh.visible = false;
       continue;
@@ -176,14 +259,29 @@ function updateProjectiles(dt) {
     e.mesh.position.set(e.x, e.y, e.z);
     if (e.k === "rpg") {
       e.mesh.lookAt(e.x + e.vx, e.y + e.vy, e.z + e.vz);
+      if (e.mesh.userData.spin) e.mesh.userData.spin.rotation.z += dt * 18;
+      if (e.mesh.userData.jet) e.mesh.userData.jet.scale.set(1, 1, 0.75 + Math.random() * 0.65);
       e.smokeT -= dt;
       if (e.smokeT <= 0) {
-        e.smokeT = 0.03;
-        fx.spawn(tex.puff, e.x, e.y, e.z, (Math.random() - 0.5) * 0.6, 0.3, (Math.random() - 0.5) * 0.6, 0.25, 0.9, 0.6, 0xbbbbbb, -0.3, 0.7);
-        fx.spawn(tex.flash, e.x, e.y, e.z, 0, 0, 0, 0.35, 0.1, 0.06, 0xffa040, 0, 1);
+        e.smokeT = 0.02;
+        const spd = Math.hypot(e.vx, e.vy, e.vz) || 1;
+        const bx = e.x - (e.vx / spd) * 0.45, by = e.y - (e.vy / spd) * 0.45, bz = e.z - (e.vz / spd) * 0.45;
+        fx.spawn(tex.puff, bx, by, bz, (Math.random() - 0.5) * 0.9, 0.4, (Math.random() - 0.5) * 0.9, 0.32, 1.35, 0.85, 0xc8c4bc, -0.4, 0.78);
+        fx.spawn(tex.flash, bx, by, bz, 0, 0, 0, 0.5, 0.12, 0.07, 0xffaa33, 0, 1);
       }
     } else {
-      e.mesh.rotation.x += dt * 8;
+      const hsp = Math.hypot(e.vx, e.vz);
+      if (hsp > 0.15) {
+        _rollAxis.set(e.vz / hsp, 0, -e.vx / hsp);
+        e.mesh.rotateOnWorldAxis(_rollAxis, hsp * dt * 2.4);
+      }
+      const led = e.mesh.userData.led;
+      if (led) {
+        const fuseLeft = Math.max(0.05, PROJ.frag.fuse - e.t);
+        const blinkHz = fuseLeft < 0.7 ? 26 : fuseLeft < 1.3 ? 13 : 6;
+        led.visible = Math.sin(e.t * blinkHz) > 0;
+        led.scale.setScalar(fuseLeft < 0.7 ? 0.42 : 0.28);
+      }
     }
   }
 }
@@ -941,15 +1039,44 @@ function connect(name) {
       if (r) r.lastShotAt = performance.now();
     }
   });
+  socket.on("proj:sync", (d) => {
+    if (!d) return;
+    const e = projs.get(d.id);
+    if (!e || e.dead) return;
+    e.x = d.x; e.y = d.y; e.z = d.z;
+    e.vx = d.vx; e.vy = d.vy; e.vz = d.vz;
+  });
   socket.on("boom", (d) => {
     if (!d) return;
     const e = projs.get(d.id);
     if (e) { scene.remove(e.mesh); projs.delete(d.id); }
-    fx.explosion(d.x, d.y, d.z, d.k === "rpg" ? 0.5 : 0.45);
+    const nx = d.nx || 0, ny = d.ny ?? 1, nz = d.nz || 0;
+    fx.explosion(d.x, d.y, d.z, d.k === "rpg" ? 0.56 : 0.48);
+    fx.blastMark([d.x, d.y, d.z], [nx, ny, nz], d.k === "rpg" ? 2.4 : 1.9);
     const sp = spatialFor(d.x, d.y, d.z, 40);
     audio.bombExplode(Math.max(0.25, sp.vol * 0.8), sp.pan);
     const dd = Math.hypot(d.x - camera.position.x, d.z - camera.position.z);
-    if (dd < 25) S.shake = Math.max(S.shake, 0.5 * (1 - dd / 25));
+    if (dd < 26) S.shake = Math.max(S.shake, 0.55 * (1 - dd / 26));
+    // Physical blast wave knockback / rocket-jump impulse
+    const def = PROJ[d.k];
+    const allowPush = d.a === S.myId || !isTeamMode(S.mode) || !d.t || d.t !== S.team;
+    if (def && P.alive && !P.prot && allowPush) {
+      const dx = P.x - d.x, dy = P.y + 0.9 - d.y, dz = P.z - d.z;
+      const dist = Math.hypot(dx, dy, dz);
+      const knockR = def.radius * 1.15;
+      if (dist <= knockR) {
+        const k = 1 - dist / knockR;
+        const dl = dist || 1;
+        const force = (def.knock || 10) * k;
+        P.vx += (dx / dl) * force;
+        P.vz += (dz / dl) * force;
+        const lift = d.k === "rpg" ? Math.max(2.6, (dy / dl) * force + 5.8 * k) : 4.2 * k;
+        if (k > 0.25) {
+          P.vy = Math.max(P.vy, lift);
+          P.onGround = false;
+        }
+      }
+    }
   });
   socket.on("kill", onKill);
   socket.on("dead", onDead);
@@ -1868,14 +1995,107 @@ function startReload() {
   if (socket) socket.emit("reload");
   updateHUD();
 }
+function isScoped() {
+  const w = WEAPONS[P.wep];
+  return !!(P.alive && w && w.zoom && P.zoom > 0 && P.zoom < w.zoom.length);
+}
+function curZoomFactor() {
+  const w = WEAPONS[P.wep];
+  if (!isScoped()) return 1;
+  return w.zoom[P.zoom] || 1;
+}
+
+const SCOPE_SVGS = {
+  sniper:
+    '<line x1="-100" y1="0" x2="100" y2="0" stroke="#0b0f14" stroke-width="0.9"/>' +
+    '<line x1="0" y1="-100" x2="0" y2="100" stroke="#0b0f14" stroke-width="0.9"/>' +
+    '<line x1="-80" y1="0" x2="-16" y2="0" stroke="#000" stroke-width="2.6"/>' +
+    '<line x1="16" y1="0" x2="80" y2="0" stroke="#000" stroke-width="2.6"/>' +
+    '<line x1="0" y1="16" x2="0" y2="80" stroke="#000" stroke-width="2.6"/>' +
+    '<circle cx="-12" cy="0" r="0.9" fill="#000"/><circle cx="-24" cy="0" r="0.9" fill="#000"/>' +
+    '<circle cx="12" cy="0" r="0.9" fill="#000"/><circle cx="24" cy="0" r="0.9" fill="#000"/>' +
+    '<circle cx="0" cy="12" r="0.9" fill="#000"/><circle cx="0" cy="24" r="0.9" fill="#000"/>' +
+    '<circle cx="0" cy="36" r="0.9" fill="#000"/><circle cx="0" cy="0" r="1.4" fill="#ff3344"/>',
+  rpg:
+    '<line x1="-68" y1="0" x2="68" y2="0" stroke="rgba(251,191,36,0.68)" stroke-width="0.7"/>' +
+    '<line x1="0" y1="-44" x2="0" y2="66" stroke="rgba(251,191,36,0.68)" stroke-width="0.7"/>' +
+    '<path d="M-7 5 L0 -1 L7 5" fill="none" stroke="#fbbf24" stroke-width="1.3"/>' +
+    '<path d="M-6 18 L0 12 L6 18" fill="none" stroke="#fbbf24" stroke-width="1.1"/>' +
+    '<path d="M-5 31 L0 26 L5 31" fill="none" stroke="#fbbf24" stroke-width="1.0"/>' +
+    '<path d="M-4 44 L0 39 L4 44" fill="none" stroke="#fbbf24" stroke-width="0.9"/>' +
+    '<line x1="-22" y1="-4" x2="-22" y2="4" stroke="#fbbf24" stroke-width="0.9"/>' +
+    '<line x1="22" y1="-4" x2="22" y2="4" stroke="#fbbf24" stroke-width="0.9"/>' +
+    '<line x1="-44" y1="-3" x2="-44" y2="3" stroke="#fbbf24" stroke-width="0.8"/>' +
+    '<line x1="44" y1="-3" x2="44" y2="3" stroke="#fbbf24" stroke-width="0.8"/>' +
+    '<text x="-52" y="13" fill="#fbbf24" font-size="5" font-family="monospace">10</text>' +
+    '<text x="42" y="13" fill="#fbbf24" font-size="5" font-family="monospace">10</text>' +
+    '<text x="10" y="20" fill="#fbbf24" font-size="4.6" font-family="monospace">200m</text>' +
+    '<text x="10" y="33" fill="#fbbf24" font-size="4.6" font-family="monospace">300m</text>' +
+    '<text x="10" y="46" fill="#fbbf24" font-size="4.6" font-family="monospace">400m</text>' +
+    '<circle cx="0" cy="0" r="1.1" fill="#fde047"/>',
+  acog:
+    '<circle cx="0" cy="0" r="46" fill="none" stroke="rgba(56,189,248,0.22)" stroke-width="1.0"/>' +
+    '<path d="M-6 5 L0 -1 L6 5" fill="none" stroke="#38bdf8" stroke-width="1.6"/>' +
+    '<line x1="0" y1="6" x2="0" y2="38" stroke="rgba(56,189,248,0.75)" stroke-width="1.0"/>' +
+    '<line x1="-5" y1="14" x2="5" y2="14" stroke="#38bdf8" stroke-width="0.9"/>' +
+    '<line x1="-4" y1="22" x2="4" y2="22" stroke="#38bdf8" stroke-width="0.9"/>' +
+    '<line x1="-3" y1="30" x2="3" y2="30" stroke="#38bdf8" stroke-width="0.9"/>' +
+    '<line x1="-34" y1="0" x2="-12" y2="0" stroke="rgba(56,189,248,0.6)" stroke-width="1.0"/>' +
+    '<line x1="12" y1="0" x2="34" y2="0" stroke="rgba(56,189,248,0.6)" stroke-width="1.0"/>',
+  kobra:
+    '<path d="M-8 6 L0 -1 L8 6" fill="none" stroke="#ff4d5a" stroke-width="1.8"/>' +
+    '<line x1="0" y1="8" x2="0" y2="19" stroke="#ff4d5a" stroke-width="1.5"/>' +
+    '<line x1="-24" y1="0" x2="-11" y2="0" stroke="#ff4d5a" stroke-width="1.5"/>' +
+    '<line x1="11" y1="0" x2="24" y2="0" stroke="#ff4d5a" stroke-width="1.5"/>' +
+    '<circle cx="0" cy="0" r="1.1" fill="#ff7582"/>',
+  pistol:
+    '<circle cx="0" cy="0" r="1.7" fill="#ff3344"/>' +
+    '<circle cx="0" cy="0" r="9" fill="none" stroke="rgba(255,80,96,0.32)" stroke-width="0.8"/>' +
+    '<line x1="-14" y1="8" x2="-6" y2="8" stroke="rgba(255,255,255,0.45)" stroke-width="1.2"/>' +
+    '<line x1="6" y1="8" x2="14" y2="8" stroke="rgba(255,255,255,0.45)" stroke-width="1.2"/>',
+  shotgun:
+    '<circle cx="0" cy="0" r="16" fill="none" stroke="#fb923c" stroke-width="1.3" stroke-dasharray="18 7"/>' +
+    '<line x1="-24" y1="0" x2="-16" y2="0" stroke="#fb923c" stroke-width="1.5"/>' +
+    '<line x1="16" y1="0" x2="24" y2="0" stroke="#fb923c" stroke-width="1.5"/>' +
+    '<line x1="0" y1="-24" x2="0" y2="-16" stroke="#fb923c" stroke-width="1.5"/>' +
+    '<line x1="0" y1="16" x2="0" y2="24" stroke="#fb923c" stroke-width="1.5"/>' +
+    '<circle cx="0" cy="0" r="1.4" fill="#fdba74"/>',
+  grenade:
+    '<path d="M-16 -10 V-16 H-10 M10 -16 H16 V-10 M-16 10 V16 H-10 M10 16 H16 V10" fill="none" stroke="#4ade80" stroke-width="1.2"/>' +
+    '<line x1="-6" y1="0" x2="6" y2="0" stroke="#4ade80" stroke-width="0.9"/>' +
+    '<line x1="0" y1="-6" x2="0" y2="6" stroke="#4ade80" stroke-width="0.9"/>' +
+    '<circle cx="0" cy="0" r="1.2" fill="#86efac"/>',
+};
+let lastScopeKey = "";
+function syncScopeOverlay() {
+  const scopeEl = $("scope");
+  if (!scopeEl) return;
+  const w = WEAPONS[P.wep];
+  const active = isScoped() && !S.isPlanting && !S.isDefusing;
+  scopeEl.classList.toggle("hidden", !active);
+  if (!active) return;
+  const kind = w.scopeKind || "sniper";
+  if (scopeEl.dataset.kind !== kind) scopeEl.dataset.kind = kind;
+  const svgEl = $("scopeSvg");
+  if (svgEl && lastScopeKey !== kind) {
+    lastScopeKey = kind;
+    svgEl.innerHTML = SCOPE_SVGS[kind] || SCOPE_SVGS.sniper;
+  }
+  const z = curZoomFactor();
+  setText("scopeMeta", `${w.scopeLabel || "OPTIC"} • ${z.toFixed(z % 1 === 0 ? 0 : 2)}×`);
+}
+
 function curSpread() {
   const w = WEAPONS[P.wep];
   let s = w.spreadStand;
   const spd = P.speedH;
-  const scoped = P.wep === "awp" && P.zoom > 0;
+  const scoped = isScoped();
   if (!P.onGround) s = w.spreadAir;
   else if (spd > 1.2) s = Math.max(s, w.spreadMove * Math.min(1, spd / 7));
-  if (scoped) s = P.onGround && spd < 1.5 ? w.scopedSpread : P.onGround ? w.scopedMove * Math.min(1, spd / 7) + w.scopedSpread : w.spreadAir * 0.6;
+  if (scoped && w.scopedSpread !== undefined) {
+    const sm = w.scopedMove !== undefined ? w.scopedMove : w.spreadMove * 0.6;
+    s = P.onGround && spd < 1.5 ? w.scopedSpread : P.onGround ? sm * Math.min(1, spd / 7) + w.scopedSpread : w.spreadAir * 0.6;
+  }
   if (keys.has("ShiftLeft") || keys.has("ShiftRight")) s *= 0.55;
   if (P.crouchT > 0.5) s *= w.crouchMul;
   s += clamp(P.shotIdx - w.freeShots, 0, 99) * w.spreadPerShot;
@@ -1915,25 +2135,33 @@ function tryFire(now) {
   camRight.setFromMatrixColumn(camera.matrixWorld, 0);
   camUp.setFromMatrixColumn(camera.matrixWorld, 1);
   const a = Math.random() * 6.2832, rr = Math.sqrt(Math.random()) * spread;
+  const scoped = isScoped();
   const dir = tmpV.copy(camFwd).addScaledVector(camRight, Math.cos(a) * rr).addScaledVector(camUp, Math.sin(a) * rr).normalize();
-  socket.emit("shoot", { dx: dir.x, dy: dir.y, dz: dir.z });
+  socket.emit("shoot", { dx: dir.x, dy: dir.y, dz: dir.z, z: scoped ? 1 : 0, vx: Math.round(P.vx * 100) / 100, vz: Math.round(P.vz * 100) / 100 });
   am.mag--; P.nextFire = now + w.interval; P.lastShot = now;
   P.prot = false;
   const pat = w.recoil[Math.min(P.shotIdx, w.recoil.length - 1)];
-  P.rec.p += pat.p * (P.crouchT > 0.5 ? 0.8 : 1);
-  P.rec.y += pat.y;
+  const rMul = (scoped && w.scopedRecoilMul) ? w.scopedRecoilMul : 1;
+  P.rec.p += pat.p * (P.crouchT > 0.5 ? 0.8 : 1) * rMul;
+  P.rec.y += pat.y * rMul;
   P.shotIdx++;
-  P.spreadViz = Math.min(P.spreadViz + 0.02, 0.06);
+  P.spreadViz = Math.min(P.spreadViz + 0.02 * rMul, 0.06);
   viewModel.fire(P.wep);
   audio.gun(P.wep, 1, 0);
-  if (!w.projectile) {
+  if (w.projectile && w.id === "rpg") {
+    const bp = tmpV2.copy(camera.position).addScaledVector(camFwd, -0.3);
+    for (let i = 0; i < 6; i++) {
+      fx.spawn(tex.puff, bp.x, bp.y, bp.z, -camFwd.x * (3 + Math.random() * 4) + (Math.random() - 0.5) * 2.5, Math.random() * 1.6, -camFwd.z * (3 + Math.random() * 4) + (Math.random() - 0.5) * 2.5, 0.45, 1.8, 0.75, 0xbab4aa, -0.4, 0.7);
+    }
+  } else if (!w.projectile) {
     const org = tmpV2.copy(camera.position).addScaledVector(camFwd, 0.9).addScaledVector(camRight, 0.2).addScaledVector(camUp, -0.14);
     if (w.pellets) {
+      const pSpread = (scoped && w.scopedPelletSpread) ? w.scopedPelletSpread : w.pelletSpread;
       for (let i = 0; i < w.pellets; i++) {
         const pd = tmpV3.copy(dir);
-        pd.x += (Math.random() - 0.5) * 2 * w.pelletSpread;
-        pd.y += (Math.random() - 0.5) * 2 * w.pelletSpread;
-        pd.z += (Math.random() - 0.5) * 2 * w.pelletSpread;
+        pd.x += (Math.random() - 0.5) * 2 * pSpread;
+        pd.y += (Math.random() - 0.5) * 2 * pSpread;
+        pd.z += (Math.random() - 0.5) * 2 * pSpread;
         pd.normalize();
         const hit = MAP.rayWorld(camera.position.x, camera.position.y, camera.position.z, pd.x, pd.y, pd.z, w.range);
         const end = pd.multiplyScalar(hit ? hit.t : Math.min(w.range, 60)).add(camera.position);
@@ -1945,7 +2173,7 @@ function tryFire(now) {
       fx.tracer(org, end, 320, 3.5);
     }
   }
-  if (P.wep === "awp") { P.zoom = 0; P.nextFire = now + w.interval; }
+  if (w.unscopeOnFire) { P.zoom = 0; P.nextFire = now + w.interval; }
   if (am.mag <= 0 && am.res > 0) setTimeout(() => { if (P.alive && P.ammo[P.wep].mag <= 0) startReload(); }, 250);
   updateHUD();
   return true;
@@ -1961,8 +2189,10 @@ function doMelee(kind, now) {
 }
 
 function cycleZoom() {
-  if (P.wep !== "awp" || !P.alive || P.reloading) return;
-  P.zoom = (P.zoom + 1) % 3; audio.zoom();
+  const w = WEAPONS[P.wep];
+  if (!w || !w.zoom || !P.alive || P.reloading || S.isPlanting || S.isDefusing) return;
+  P.zoom = (P.zoom + 1) % w.zoom.length;
+  audio.zoom();
 }
 
 function cycleSpectator(dir = 1) {
@@ -2056,7 +2286,7 @@ window.addEventListener("blur", () => {
 });
 document.addEventListener("mousemove", (e) => {
   if (document.pointerLockElement !== canvas || S.paused) return;
-  const zoomF = P.alive && P.zoom > 0 ? 1 / WEAPONS.awp.zoom[P.zoom] : 1;
+  const zoomF = 1 / curZoomFactor();
   const k = 0.0022 * settings.sens * zoomF;
   P.yaw -= e.movementX * k;
   P.pitch = clamp(P.pitch - e.movementY * k, -1.52, 1.52);
@@ -2104,6 +2334,7 @@ function updateLocal(dt) {
 
   const inFreeze = (S.mode === "bomb" && S.bomb && S.bomb.phase === "freeze") || (S.mode === "1v1" && S.duel && S.duel.phase === "freeze");
   const busyBomb = S.isPlanting || S.isDefusing;
+  if (busyBomb) P.zoom = 0;
 
   const w = WEAPONS[P.wep];
   const fw = (inFreeze || busyBomb) ? 0 : ((keys.has("KeyW") ? 1 : 0) - (keys.has("KeyS") ? 1 : 0));
@@ -2244,12 +2475,12 @@ function updateCamera(dt) {
   camera.rotation.set(clamp(P.pitch + P.rec.p, -1.55, 1.55), P.yaw + P.rec.y, P.alive ? 0 : -P.camY * 0.25);
 
   let fov = settings.fov;
-  if (P.alive && P.wep === "awp" && P.zoom > 0) {
-    const z = WEAPONS.awp.zoom[P.zoom];
+  if (isScoped()) {
+    const z = curZoomFactor();
     fov = (2 * Math.atan(Math.tan((settings.fov * Math.PI) / 360) / z) * 180) / Math.PI;
   }
   if (Math.abs(camera.fov - fov) > 0.01) { camera.fov = lerp(camera.fov, fov, Math.min(1, dt * 25)); camera.updateProjectionMatrix(); }
-  $("scope").classList.toggle("hidden", !(P.alive && P.wep === "awp" && P.zoom > 0));
+  syncScopeOverlay();
 }
 
 function sendState(now) {
@@ -2374,7 +2605,7 @@ function drawRadar() {
 const chEl = { t: $("chT"), b: $("chB"), l: $("chL"), r: $("chR") };
 let lastChGap = -1;
 function updateCrosshair() {
-  const scoped = P.wep === "awp" && P.zoom > 0;
+  const scoped = isScoped();
   $("crosshair").style.display = scoped || !P.alive ? "none" : "block";
   const target = P.alive ? curSpread() + P.spreadViz * 0.5 : 0;
   P.csp = lerp(P.csp || 0, target, 0.3);
@@ -2392,7 +2623,7 @@ function updateCrosshair() {
 const _fwd = new THREE.Vector3();
 function updateNameTags() {
   camera.getWorldDirection(_fwd);
-  const scoped = P.wep === "awp" && P.zoom > 0;
+  const scoped = isScoped();
   for (const r of remotes.values()) {
     let show = false;
     if (r.alive && (P.alive || S.mode === "bomb")) {
@@ -2452,12 +2683,17 @@ function frame(nowMs) {
     updateRemotes(dt);
     updateProjectiles(dt);
     updateCamera(dt);
+    updateGrenadeArc();
     sendState(nowMs);
     frameCount++;
     if (frameCount % 3 === 0) updateNameTags();
+    const curW = WEAPONS[P.wep];
+    const scoped = isScoped();
     viewModel.update(dt, {
       speed: P.alive ? P.speedH : 0, onGround: P.onGround, airborne: !P.onGround, crouch: P.crouchT > 0.5,
-      lookDX: mdx, lookDY: mdy, hidden: !P.alive || (P.wep === "awp" && P.zoom > 0),
+      lookDX: mdx, lookDY: mdy, hidden: !P.alive,
+      ads: scoped, adsPos: curW ? curW.adsPos : null, hideScoped: !!(curW && curW.hideVM),
+      mag: P.ammo[P.wep] ? P.ammo[P.wep].mag : 1,
     });
     mdx = mdy = 0;
     updateCrosshair();
