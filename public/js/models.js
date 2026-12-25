@@ -88,11 +88,18 @@ export function createPlayerModel(THREE, skinIdx, name, isBot, team = "") {
   const holder = new THREE.Group();
   holder.position.set(0.12, -0.28, -0.42);
   upper.add(holder);
-  for (const id of WEAPON_ORDER) {
-    const g = buildGunModel(THREE, id);
-    g.group.visible = false;
-    holder.add(g.group);
-    guns[id] = g;
+  const outlines = [];
+  let detailHigh = true;
+  root.traverse((c) => { if (c.userData.outline) outlines.push(c); });
+  function ensureGun(id) {
+    if (!guns[id]) {
+      const g = buildGunModel(THREE, id);
+      g.group.visible = false;
+      holder.add(g.group);
+      guns[id] = g;
+      g.group.traverse((c) => { if (c.userData.outline) { outlines.push(c); c.visible = detailHigh; } });
+    }
+    return guns[id];
   }
 
   // spawn-protection shield bubble
@@ -156,10 +163,16 @@ export function createPlayerModel(THREE, skinIdx, name, isBot, team = "") {
   const api = {
     root, tag, voiceSprite, name, team,
     setWeapon(id) {
-      if (!guns[id]) id = "ak47";
+      if (!WEAPON_ORDER.includes(id)) id = "ak47";
       if (st.curGun === id) return;
-      if (st.curGun) guns[st.curGun].group.visible = false;
+      ensureGun(id);
+      if (st.curGun && guns[st.curGun]) guns[st.curGun].group.visible = false;
       guns[id].group.visible = true; st.curGun = id;
+    },
+    setDetail(high) {
+      if (high === detailHigh) return;
+      detailHigh = high;
+      for (const o of outlines) o.visible = high;
     },
     setHp(hp) { if (hp !== lastHp) drawTag(hp); },
     setVoice(ch) { if (ch !== curVoice) drawVoice(ch || ""); },
@@ -190,15 +203,18 @@ export function createPlayerModel(THREE, skinIdx, name, isBot, team = "") {
       if (shield.visible) { shield.material.opacity = 0.22 + Math.sin(st.pulse) * 0.08; shield.rotation.y += dt; }
     },
     muzzleWorld(out) {
-      const g = guns[st.curGun || "ak47"];
+      const g = ensureGun(st.curGun || "ak47");
       out.copy(g.muzzle);
       g.group.localToWorld(out);
       return out;
     },
     dispose() {
-      root.traverse((c) => { if (c.geometry) c.geometry.dispose(); });
+      shield.geometry.dispose();
+      shield.material.dispose();
       tagTex.dispose();
+      tag.material.dispose();
       voiceTex.dispose();
+      voiceSprite.material.dispose();
     },
   };
   api.setWeapon("ak47");

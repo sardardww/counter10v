@@ -97,21 +97,23 @@ export class Effects {
     f.m.visible = true; f.t = 0.06;
   }
 
-  // Massive CS2 C4 bomb detonation
-  explosion(x, y, z) {
+  // Massive CS2 C4 bomb detonation (scaled for RPG / frag explosions)
+  explosion(x, y, z, scale = 1) {
     const T = this.tex, r = Math.random;
-    this.spawn(T.flash, x, y + 0.6, z, 0, 0, 0, 2.5, 16.0, 0.38, 0xfff0a0, 0, 1);
-    for (let i = 0; i < 28; i++) {
-      const a = r() * 6.28, sp = 4 + r() * 14, up = 2 + r() * 10;
-      this.spawn(T.puff, x, y + 0.4, z, Math.cos(a) * sp, up, Math.sin(a) * sp, 1.4, 5.5, 1.1 + r() * 0.9, i % 2 ? 0xff7a1f : 0xffc83a, 3, 0.95);
+    const cm = Math.max(0.4, scale);
+    const n1 = Math.round(28 * cm), n2 = Math.round(36 * cm), n3 = Math.round(34 * cm);
+    this.spawn(T.flash, x, y + 0.6 * scale, z, 0, 0, 0, 2.5 * scale, 16.0 * scale, 0.38, 0xfff0a0, 0, 1);
+    for (let i = 0; i < n1; i++) {
+      const a = r() * 6.28, sp = (4 + r() * 14) * scale, up = (2 + r() * 10) * scale;
+      this.spawn(T.puff, x, y + 0.4 * scale, z, Math.cos(a) * sp, up, Math.sin(a) * sp, 1.4 * scale, 5.5 * scale, 1.1 + r() * 0.9, i % 2 ? 0xff7a1f : 0xffc83a, 3, 0.95);
     }
-    for (let i = 0; i < 36; i++) {
-      const a = r() * 6.28, sp = 2 + r() * 10, up = 3 + r() * 9;
-      this.spawn(T.puff, x, y + 0.8, z, Math.cos(a) * sp, up, Math.sin(a) * sp, 1.8, 7.2, 2.0 + r() * 1.4, 0x2c2620, -0.4, 0.82);
+    for (let i = 0; i < n2; i++) {
+      const a = r() * 6.28, sp = (2 + r() * 10) * scale, up = (3 + r() * 9) * scale;
+      this.spawn(T.puff, x, y + 0.8 * scale, z, Math.cos(a) * sp, up, Math.sin(a) * sp, 1.8 * scale, 7.2 * scale, 2.0 + r() * 1.4, 0x2c2620, -0.4, 0.82);
     }
-    for (let i = 0; i < 34; i++) {
-      const a = r() * 6.28, sp = 8 + r() * 20, up = 5 + r() * 16;
-      this.spawn(T.spark, x, y + 0.5, z, Math.cos(a) * sp, up, Math.sin(a) * sp, 0.55, 0.08, 0.8 + r() * 0.7, 0xffd23a, 18, 1);
+    for (let i = 0; i < n3; i++) {
+      const a = r() * 6.28, sp = (8 + r() * 20) * scale, up = (5 + r() * 16) * scale;
+      this.spawn(T.spark, x, y + 0.5 * scale, z, Math.cos(a) * sp, up, Math.sin(a) * sp, 0.55 * scale, 0.08 * scale, 0.8 + r() * 0.7, 0xffd23a, 18, 1);
     }
   }
 

@@ -1904,6 +1904,7 @@ table.lb td.empty { text-align: center; color: var(--subtle); padding: 22px; }
 }
 .set-grid input[type=range] { width: 100%; accent-color: var(--t); }
 .set-grid input[type=color] { width: 54px; height: 28px; border: 1px solid var(--border-bright); border-radius: 6px; background: none; }
+.set-grid select { width: 100%; padding: 6px 8px; font-size: 14px; color: #fff; background: rgba(6, 9, 15, 0.72); border: 1px solid var(--border-bright); border-radius: 6px; }
 .ch-preview { margin: 14px 0 4px; display: grid; place-items: center; }
 .ch-demo { position: relative; width: 58px; height: 58px; background: #3b4252; border: 1px solid var(--border-bright); border-radius: 8px; }
 .ch-demo i { position: absolute; background: var(--ch-color); box-shadow: 0 0 0 1px #000; }

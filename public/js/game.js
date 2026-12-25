@@ -11,7 +11,7 @@ import { createTextures } from "./textures.js";
 import { AudioEngine } from "./audio.js";
 import * as DUST_MAP from "./map.js";
 import * as AIM_MAP from "./map1v1.js";
-import { WEAPONS, WEAPON_ORDER, SKINS, RANKS, rankIndex, WEAPON_ICONS, HEADSHOT_ICON, buildGunModel, ViewModel } from "./weapons.js";
+import { WEAPONS, WEAPON_ORDER, PROJ, stepProjectile, SKINS, RANKS, rankIndex, WEAPON_ICONS, HEADSHOT_ICON, buildGunModel, ViewModel } from "./weapons.js";
 import { Effects } from "./effects.js";
 import { createPlayerModel } from "./models.js";
 import { VoiceChat } from "./voice.js";
@@ -43,7 +43,7 @@ const MODE_LABELS = {
 const DEFAULTS = {
   sens: 1, fov: 85, volume: 70, voiceVol: 90,
   chColor: "#33ff66", chSize: 9, chGap: 4, chThick: 2,
-  name: "", skin: 0, cs2Mode: "bomb", team: "CT",
+  name: "", skin: 0, cs2Mode: "bomb", team: "CT", quality: "balanced",
 };
 let settings = { ...DEFAULTS };
 try { settings = { ...DEFAULTS, ...JSON.parse(localStorage.getItem("dust16.settings") || "{}") }; } catch (e) { /* ignore */ }
@@ -58,16 +58,27 @@ try {
 // ----------------------------------------------------------------------------
 //  renderer / scene
 // ----------------------------------------------------------------------------
+const Q_PRESETS = {
+  high:     { pr: 2,    aa: true,  shadows: true,  map: 2048, soft: true },
+  balanced: { pr: 1.25, aa: true,  shadows: true,  map: 1024, soft: false },
+  low:      { pr: 1,    aa: false, shadows: false, map: 512,  soft: false },
+};
+const Q = Q_PRESETS[settings.quality] || Q_PRESETS.balanced;
+const prCap = Math.min(window.devicePixelRatio || 1, Q.pr);
+let curPR = prCap;
+
 const canvas = $("game");
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: Q.aa, powerPreference: "high-performance" });
+renderer.setPixelRatio(curPR);
+renderer.shadowMap.enabled = Q.shadows;
+renderer.shadowMap.type = Q.soft ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+renderer.shadowMap.autoUpdate = false;
+renderer.shadowMap.needsUpdate = true;
 renderer.autoClear = false;
 
 const scene = new THREE.Scene();
 const FOG_COLOR = 0xeed3a2;
-scene.fog = new THREE.Fog(FOG_COLOR, 110, 420);
+scene.fog = new THREE.Fog(FOG_COLOR, 110, settings.quality === "low" ? 260 : 420);
 const camera = new THREE.PerspectiveCamera(settings.fov, 1, 0.08, 1500);
 camera.rotation.order = "YXZ";
 scene.add(camera);
@@ -86,11 +97,12 @@ audio.volume = settings.volume / 100;
 scene.add(new THREE.HemisphereLight(0xb9ddff, 0xd9b27a, 2.1));
 const sunDirV = new THREE.Vector3(0.55, 0.7, 0.38).normalize();
 const sun = new THREE.DirectionalLight(0xfff0d2, 2.3);
-sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+sun.castShadow = Q.shadows;
+sun.shadow.mapSize.set(Q.map, Q.map);
 Object.assign(sun.shadow.camera, { left: -52, right: 52, top: 52, bottom: -52, near: 1, far: 320 });
 sun.shadow.bias = -0.0006; sun.shadow.normalBias = 0.04;
 scene.add(sun, sun.target);
+let lastSunKey = "";
 
 // sky dome + sun disc + blocky clouds
 const sky = new THREE.Mesh(new THREE.SphereGeometry(700, 24, 16), new THREE.MeshBasicMaterial({ map: tex.sky, side: THREE.BackSide, fog: false, depthWrite: false }));
@@ -121,11 +133,68 @@ const dustMapBuilt = DUST_MAP.buildMapScene(THREE, tex, scene);
 const aimMapBuilt = AIM_MAP.buildMapScene(THREE, tex, scene);
 aimMapBuilt.group.visible = false;
 
+const projs = new Map();
+const projAssets = {
+  rocketBodyGeo: new THREE.CylinderGeometry(0.06, 0.06, 0.6, 8),
+  rocketTipGeo: new THREE.ConeGeometry(0.07, 0.18, 8),
+  rocketBodyMat: new THREE.MeshLambertMaterial({ color: 0x556b2f }),
+  rocketTipMat: new THREE.MeshLambertMaterial({ color: 0x6b4a2a }),
+  grenGeo: new THREE.SphereGeometry(0.1, 10, 8),
+  grenMat: new THREE.MeshLambertMaterial({ color: 0x3d4a2a }),
+};
+projAssets.rocketBodyGeo.rotateX(Math.PI / 2);
+projAssets.rocketTipGeo.rotateX(-Math.PI / 2);
+function makeProjMesh(k) {
+  if (k === "rpg") {
+    const g = new THREE.Group();
+    const b = new THREE.Mesh(projAssets.rocketBodyGeo, projAssets.rocketBodyMat);
+    const t = new THREE.Mesh(projAssets.rocketTipGeo, projAssets.rocketTipMat);
+    t.position.z = -0.38;
+    g.add(b, t);
+    return g;
+  }
+  return new THREE.Mesh(projAssets.grenGeo, projAssets.grenMat);
+}
+function clearProjectiles() {
+  for (const e of projs.values()) scene.remove(e.mesh);
+  projs.clear();
+}
+function updateProjectiles(dt) {
+  for (const [id, e] of projs) {
+    e.t += dt;
+    if (e.t > 6) {
+      scene.remove(e.mesh);
+      projs.delete(id);
+      continue;
+    }
+    if (e.dead) { e.mesh.visible = false; continue; }
+    if (stepProjectile(e, dt, MAP.rayWorld)) {
+      e.dead = true;
+      e.mesh.visible = false;
+      continue;
+    }
+    e.mesh.position.set(e.x, e.y, e.z);
+    if (e.k === "rpg") {
+      e.mesh.lookAt(e.x + e.vx, e.y + e.vy, e.z + e.vz);
+      e.smokeT -= dt;
+      if (e.smokeT <= 0) {
+        e.smokeT = 0.03;
+        fx.spawn(tex.puff, e.x, e.y, e.z, (Math.random() - 0.5) * 0.6, 0.3, (Math.random() - 0.5) * 0.6, 0.25, 0.9, 0.6, 0xbbbbbb, -0.3, 0.7);
+        fx.spawn(tex.flash, e.x, e.y, e.z, 0, 0, 0, 0.35, 0.1, 0.06, 0xffa040, 0, 1);
+      }
+    } else {
+      e.mesh.rotation.x += dt * 8;
+    }
+  }
+}
+
 function setActiveMap(mode) {
   const is1v1 = mode === "1v1";
   MAP = is1v1 ? AIM_MAP : DUST_MAP;
   dustMapBuilt.group.visible = !is1v1;
   aimMapBuilt.group.visible = is1v1;
+  clearProjectiles();
+  lastSunKey = "";
   rebuildRadarBase();
 }
 
@@ -576,7 +645,7 @@ function buildSkins() {
 // Center 3D Operator Showcase with 1:1 Pointer Drag + Momentum Handoff
 const prevCanvas = $("skinPreview");
 const prevRenderer = new THREE.WebGLRenderer({ canvas: prevCanvas, antialias: true, alpha: true });
-prevRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+prevRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, Q.pr));
 prevRenderer.setSize(310, 390, false);
 const prevScene = new THREE.Scene();
 prevScene.add(new THREE.HemisphereLight(0xdbeafe, 0x927248, 2.5));
@@ -686,6 +755,16 @@ bindSetting("setChSize", "chSize", (v) => v + "px", applyCrosshairStyle);
 bindSetting("setChGap", "chGap", (v) => v + "px");
 bindSetting("setChThick", "chThick", (v) => v + "px", applyCrosshairStyle);
 applyCrosshairStyle();
+const qSel = $("setQuality");
+if (qSel) {
+  qSel.value = settings.quality || "balanced";
+  qSel.addEventListener("change", (e) => {
+    settings.quality = e.target.value;
+    saveSettings();
+    if (!S.playing) location.reload();
+    else setText("setQualityNote", "• applies after reload");
+  });
+}
 
 function openSettings(from, triggerEl) {
   S.settingsFrom = from;
@@ -848,6 +927,30 @@ function connect(name) {
   socket.on("leave", (d) => { removeRemote(d.id); voice.removePeer(d.id); });
   socket.on("shot", onShot);
   socket.on("melee", onMelee);
+  socket.on("proj", (d) => {
+    if (!d || !PROJ[d.k]) return;
+    const mesh = makeProjMesh(d.k);
+    mesh.position.set(d.x, d.y, d.z);
+    if (d.k === "rpg") mesh.lookAt(d.x + d.vx, d.y + d.vy, d.z + d.vz);
+    scene.add(mesh);
+    projs.set(d.id, { k: d.k, x: d.x, y: d.y, z: d.z, vx: d.vx, vy: d.vy, vz: d.vz, mesh, dead: false, t: 0, smokeT: 0 });
+    if (d.a !== S.myId) {
+      const sp = spatialFor(d.x, d.y, d.z, 18);
+      audio.gun(d.k, sp.vol, sp.pan);
+      const r = remotes.get(d.a);
+      if (r) r.lastShotAt = performance.now();
+    }
+  });
+  socket.on("boom", (d) => {
+    if (!d) return;
+    const e = projs.get(d.id);
+    if (e) { scene.remove(e.mesh); projs.delete(d.id); }
+    fx.explosion(d.x, d.y, d.z, d.k === "rpg" ? 0.5 : 0.45);
+    const sp = spatialFor(d.x, d.y, d.z, 40);
+    audio.bombExplode(Math.max(0.25, sp.vol * 0.8), sp.pan);
+    const dd = Math.hypot(d.x - camera.position.x, d.z - camera.position.z);
+    if (dd < 25) S.shake = Math.max(S.shake, 0.5 * (1 - dd / 25));
+  });
   socket.on("kill", onKill);
   socket.on("dead", onDead);
   socket.on("hurt", onHurt);
@@ -1479,6 +1582,8 @@ function updateRemotes(dt) {
     const m = r.model;
     m.root.position.set(x, y, z); m.root.rotation.y = yaw;
     m.setWeapon(r.wep); m.setHp(r.hp);
+    const dc = Math.hypot(x - camera.position.x, z - camera.position.z);
+    m.setDetail(dc < 28);
     m.update(dt, { speed: r.alive ? r.speed : 0, crouch: r.crouch, alive: r.alive, pitch, prot: r.prot, hasBomb: r.hasBomb });
     if (r.alive && r.speed > 3.2 && !r.crouch) {
       r.stepDist += r.speed * dt;
@@ -1506,9 +1611,11 @@ function onShot(m) {
     const from = tmpV.set(m.o[0], m.o[1], m.o[2]);
     if (r) { r.model.root.updateMatrixWorld(true); r.model.muzzleWorld(from); r.lastShotAt = performance.now(); }
     fx.tracer(from, tmpV2.set(e[0], e[1], e[2]));
-    fx.muzzle(from);
-    const sp = spatialFor(m.o[0], m.o[1], m.o[2], 16);
-    audio.gun(m.w, sp.vol, sp.pan);
+    if (!m.pi) {
+      fx.muzzle(from);
+      const sp = spatialFor(m.o[0], m.o[1], m.o[2], 16);
+      audio.gun(m.w, sp.vol, sp.pan);
+    }
   }
   if (m.k === "player") fx.hitBurst(e, m.h && m.h.hs);
   else if (m.k !== "none") fx.impact(m.k === "wood" ? "wood" : m.k === "sand" ? "sand" : "stone", e, m.n);
@@ -1567,7 +1674,7 @@ function onDead(m) {
   audio.death();
   updateHUD();
   const kc = $("killcam");
-  const wn = m.w === "fall" ? "Fall damage" : m.w === "c4" ? "C4 Explosion" : (WEAPONS[m.w] ? WEAPONS[m.w].name : m.w);
+  const wn = m.w === "fall" ? "Fall damage" : m.w === "c4" ? "C4 Explosion" : m.w === "rpg" ? "RPG-7" : m.w === "frag" ? "Frag Grenade" : (WEAPONS[m.w] ? WEAPONS[m.w].name : m.w);
   $("kcWho").innerHTML = m.k ? `Eliminated by <b>${esc(m.kn)}</b>` : m.w === "c4" ? "Killed by <b>C4 Blast</b>" : "You <b>were eliminated</b>";
   $("kcWith").innerHTML = (WEAPON_ICONS[m.w] || "") + " " + esc(wn) + (m.hs && m.k ? " " + HEADSHOT_ICON : "") + (m.k ? ` &nbsp;•&nbsp; ${m.d} m` : "");
   $("kcDelta").textContent = m.delta ? `${m.delta} ELO` : "";
@@ -1730,6 +1837,9 @@ function renderScoreboard() {
 function availWeapons() {
   return S.hasBomb ? WEAPON_ORDER : WEAPON_ORDER.filter((id) => id !== "c4");
 }
+function weaponForSlot(n) {
+  return availWeapons().find((id) => WEAPONS[id].slot === n);
+}
 function setWeapon(id, silent) {
   if (id === "c4" && !S.hasBomb) return;
   if (!WEAPONS[id]) id = "ak47";
@@ -1816,10 +1926,25 @@ function tryFire(now) {
   P.spreadViz = Math.min(P.spreadViz + 0.02, 0.06);
   viewModel.fire(P.wep);
   audio.gun(P.wep, 1, 0);
-  const org = tmpV2.copy(camera.position).addScaledVector(camFwd, 0.9).addScaledVector(camRight, 0.2).addScaledVector(camUp, -0.14);
-  const hit = MAP.rayWorld(camera.position.x, camera.position.y, camera.position.z, dir.x, dir.y, dir.z, w.range);
-  const end = tmpV3.copy(camera.position).addScaledVector(dir, hit ? hit.t : Math.min(w.range, 200));
-  fx.tracer(org, end, 320, 3.5);
+  if (!w.projectile) {
+    const org = tmpV2.copy(camera.position).addScaledVector(camFwd, 0.9).addScaledVector(camRight, 0.2).addScaledVector(camUp, -0.14);
+    if (w.pellets) {
+      for (let i = 0; i < w.pellets; i++) {
+        const pd = tmpV3.copy(dir);
+        pd.x += (Math.random() - 0.5) * 2 * w.pelletSpread;
+        pd.y += (Math.random() - 0.5) * 2 * w.pelletSpread;
+        pd.z += (Math.random() - 0.5) * 2 * w.pelletSpread;
+        pd.normalize();
+        const hit = MAP.rayWorld(camera.position.x, camera.position.y, camera.position.z, pd.x, pd.y, pd.z, w.range);
+        const end = pd.multiplyScalar(hit ? hit.t : Math.min(w.range, 60)).add(camera.position);
+        fx.tracer(org, end, 320, 2);
+      }
+    } else {
+      const hit = MAP.rayWorld(camera.position.x, camera.position.y, camera.position.z, dir.x, dir.y, dir.z, w.range);
+      const end = tmpV3.copy(camera.position).addScaledVector(dir, hit ? hit.t : Math.min(w.range, 200));
+      fx.tracer(org, end, 320, 3.5);
+    }
+  }
   if (P.wep === "awp") { P.zoom = 0; P.nextFire = now + w.interval; }
   if (am.mag <= 0 && am.res > 0) setTimeout(() => { if (P.alive && P.ammo[P.wep].mag <= 0) startReload(); }, 250);
   updateHUD();
@@ -1869,11 +1994,14 @@ window.addEventListener("keydown", (e) => {
     if (e.code === "KeyB") { e.preventDefault(); audio.uiClick(); closeBuyModal(true); return; }
     if (e.code.startsWith("Digit")) {
       const n = parseInt(e.code.slice(5), 10);
-      if (n >= 1 && n <= 5) {
-        e.preventDefault();
-        audio.uiClick();
-        if (P.alive) setWeapon(WEAPON_ORDER[n - 1]);
-        closeBuyModal(true);
+      if (n >= 1 && n <= 9) {
+        const id = WEAPON_ORDER.find((wid) => wid !== "c4" && WEAPONS[wid].slot === n);
+        if (id) {
+          e.preventDefault();
+          audio.uiClick();
+          if (P.alive) setWeapon(id);
+          closeBuyModal(true);
+        }
       }
     }
     return;
@@ -1905,7 +2033,8 @@ window.addEventListener("keydown", (e) => {
   if (e.code === "Space") e.preventDefault();
   if (e.code.startsWith("Digit")) {
     const n = parseInt(e.code.slice(5), 10);
-    if (n >= 1 && n <= 6 && P.alive) setWeapon(WEAPON_ORDER[n - 1]);
+    const id = weaponForSlot(n);
+    if (id && P.alive) setWeapon(id);
   }
   if (e.code === "KeyR" && P.alive) startReload();
   if (e.code === "KeyQ" && P.alive) setWeapon(P.prevWep);
@@ -2243,13 +2372,16 @@ function drawRadar() {
 }
 
 const chEl = { t: $("chT"), b: $("chB"), l: $("chL"), r: $("chR") };
+let lastChGap = -1;
 function updateCrosshair() {
   const scoped = P.wep === "awp" && P.zoom > 0;
   $("crosshair").style.display = scoped || !P.alive ? "none" : "block";
   const target = P.alive ? curSpread() + P.spreadViz * 0.5 : 0;
   P.csp = lerp(P.csp || 0, target, 0.3);
   const pxPerRad = (window.innerHeight / 2) / Math.tan((camera.fov * Math.PI) / 360);
-  const gap = settings.chGap + Math.min(P.csp * pxPerRad, 90);
+  const gap = Math.round((settings.chGap + Math.min(P.csp * pxPerRad, 90)) * 2) / 2;
+  if (gap === lastChGap) return;
+  lastChGap = gap;
   const g = gap + "px";
   chEl.t.style.transform = `translate(-50%, calc(-100% - ${g}))`;
   chEl.b.style.transform = `translate(-50%, ${g})`;
@@ -2283,6 +2415,7 @@ let lastT = performance.now();
 let orbit = 0;
 let frameCount = 0;
 let fpsAcc = 0, fpsFrames = 0;
+let dynAcc = 0, dynFrames = 0;
 
 function frame(nowMs) {
   requestAnimationFrame(frame);
@@ -2296,6 +2429,17 @@ function frame(nowMs) {
     setText("fpsVal", String(Math.min(240, Math.round(fpsFrames / fpsAcc))));
     fpsAcc = 0; fpsFrames = 0;
   }
+  if (S.playing && S.joined) {
+    dynAcc += rawDt; dynFrames++;
+    if (dynAcc >= 3.0) {
+      const avg = dynFrames / dynAcc;
+      dynAcc = 0; dynFrames = 0;
+      let nextPR = curPR;
+      if (avg < 40 && curPR > 0.75) nextPR = Math.max(0.75, +(curPR - 0.15).toFixed(2));
+      else if (avg > 58 && curPR < prCap) nextPR = Math.min(prCap, +(curPR + 0.1).toFixed(2));
+      if (nextPR !== curPR) { curPR = nextPR; renderer.setPixelRatio(curPR); resize(); }
+    }
+  }
   const lvl = voice.micLevel || 0;
   const hudFill = $("voiceMeterFill");
   if (hudFill) hudFill.style.transform = `scaleX(${lvl.toFixed(3)})`;
@@ -2306,30 +2450,44 @@ function frame(nowMs) {
     updateBombWorldAndPrompts(dt, nowMs);
     updateLocal(dt);
     updateRemotes(dt);
+    updateProjectiles(dt);
     updateCamera(dt);
     sendState(nowMs);
-    updateNameTags();
+    frameCount++;
+    if (frameCount % 3 === 0) updateNameTags();
     viewModel.update(dt, {
       speed: P.alive ? P.speedH : 0, onGround: P.onGround, airborne: !P.onGround, crouch: P.crouchT > 0.5,
       lookDX: mdx, lookDY: mdy, hidden: !P.alive || (P.wep === "awp" && P.zoom > 0),
     });
     mdx = mdy = 0;
     updateCrosshair();
-    drawRadar();
+    if (frameCount % 2 === 0) drawRadar();
     $("prot").classList.toggle("hidden", !(P.prot && P.alive));
-    frameCount++;
     if (isTeamMode(S.mode) && (frameCount % 4 === 0)) updateMatchHud();
     if (S.sbShown && (frameCount % 30 === 0)) renderScoreboard();
-    sun.position.set(camera.position.x + sunDirV.x * 120, sunDirV.y * 120, camera.position.z + sunDirV.z * 120);
-    sun.target.position.set(camera.position.x, 0, camera.position.z);
+    const sx = Math.round(camera.position.x / 16) * 16;
+    const sz = Math.round(camera.position.z / 16) * 16;
+    const sunKey = sx + "," + sz;
+    if (sunKey !== lastSunKey) {
+      lastSunKey = sunKey;
+      sun.position.set(sx + sunDirV.x * 120, sunDirV.y * 120, sz + sunDirV.z * 120);
+      sun.target.position.set(sx, 0, sz);
+      sun.target.updateMatrixWorld();
+      renderer.shadowMap.needsUpdate = true;
+    }
   } else {
     orbit += dt * 0.1;
     const R = 94, Hh = 42;
     camera.position.set(Math.cos(orbit) * R, Hh, Math.sin(orbit) * R);
     camera.lookAt(0, 2, 0);
     if (camera.fov !== 58) { camera.fov = 58; camera.updateProjectionMatrix(); }
-    sun.position.set(sunDirV.x * 120, sunDirV.y * 120, sunDirV.z * 120);
-    sun.target.position.set(0, 0, 0);
+    if (lastSunKey !== "0,0") {
+      lastSunKey = "0,0";
+      sun.position.set(sunDirV.x * 120, sunDirV.y * 120, sunDirV.z * 120);
+      sun.target.position.set(0, 0, 0);
+      sun.target.updateMatrixWorld();
+      renderer.shadowMap.needsUpdate = true;
+    }
     if (prevModel) {
       if (!prevDrag) {
         if (Math.abs(prevVel) > 0.0005) {

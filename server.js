@@ -58,12 +58,13 @@ const BOT_NAMES = [
   "Dagger", "Reaper", "Warden", "Titan", "Specter", "Ghost",
   "Cipher", "Vector", "Anubis", "Sphinx",
 ];
-const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4"];
+const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4", "xm1014", "rpg", "frag"];
 
 let MAPLIB = null;
 let MAP1V1 = null;
 let W = null; // WEAPONS
 let RANKLIB = null;
+let PROJLIB = null;
 let io = null;
 let ready = null;
 
@@ -230,6 +231,8 @@ function makeRoom(mode) {
     lastBombSync: 0,
     rosterDirty: true,
     lastRoster: 0,
+    projectiles: [],
+    nextProjId: 1,
   };
 }
 const rooms = {
@@ -889,7 +892,7 @@ function killPlayer(victim, killer, weaponId, hs, dist) {
 
 function cancelProtection(p) { p.protUntil = 0; }
 
-function fireBullet(shooter, dir, weaponId) {
+function fireBullet(shooter, dir, weaponId, pelletIdx = 0) {
   const room = shooter.room;
   const wdef = W[weaponId];
   const eye = eyeOf(shooter);
@@ -919,17 +922,85 @@ function fireBullet(shooter, dir, weaponId) {
     a: shooter.id, w: weaponId, o: [round2(ox), round2(oy), round2(oz)], e: [round2(ex), round2(ey), round2(ez)],
     n: world && !hit ? [world.nx, world.ny, world.nz] : [0, 1, 0], k: hit ? "player" : world ? world.kind : "none",
   };
+  if (pelletIdx) msg.pi = pelletIdx;
   if (hit) {
-    const raw = hit.hs ? wdef.hs : wdef.dmg;
+    let raw = hit.hs ? wdef.hs : wdef.dmg;
+    if (wdef.falloff) {
+      raw = Math.round(raw * clamp(1 - Math.max(0, bestT - wdef.falloff[0]) / wdef.falloff[1], 0.2, 1));
+    }
     const dmg = applyDamage(hit.v, shooter, raw, hit.hs, weaponId, bestT);
     msg.h = { v: hit.v.id, hs: hit.hs, dmg, hp: Math.max(0, hit.v.hp) };
   }
   io.to(room.key).emit("shot", msg);
   shooter.lastShotAt = t;
-  for (const b of room.players.values()) {
-    if (!b.bot || !b.alive || b === shooter || !b.ai) continue;
-    if (isSameTeam(b, shooter)) continue;
-    if (Math.hypot(b.x - shooter.x, b.z - shooter.z) < 35 && !b.ai.target) b.ai.heard = { x: shooter.x, y: shooter.y, z: shooter.z, t };
+  if (pelletIdx === 0) {
+    for (const b of room.players.values()) {
+      if (!b.bot || !b.alive || b === shooter || !b.ai) continue;
+      if (isSameTeam(b, shooter)) continue;
+      if (Math.hypot(b.x - shooter.x, b.z - shooter.z) < 35 && !b.ai.target) b.ai.heard = { x: shooter.x, y: shooter.y, z: shooter.z, t };
+    }
+  }
+}
+
+function spawnProjectile(p, dir, k) {
+  const def = PROJLIB.PROJ[k];
+  const room = p.room;
+  const t = now();
+  const eye = eyeOf(p);
+  const pr = {
+    id: room.nextProjId++,
+    k,
+    owner: p,
+    x: p.x + dir[0] * 0.6,
+    y: p.y + eye + dir[1] * 0.6 - 0.1,
+    z: p.z + dir[2] * 0.6,
+    vx: dir[0] * def.speed,
+    vy: dir[1] * def.speed + (k === "frag" ? 3 : 0),
+    vz: dir[2] * def.speed,
+    born: t,
+    fuseAt: t + def.fuse * 1000,
+  };
+  room.projectiles.push(pr);
+  io.to(room.key).emit("proj", {
+    id: pr.id, k, a: p.id,
+    x: round2(pr.x), y: round2(pr.y), z: round2(pr.z),
+    vx: round2(pr.vx), vy: round2(pr.vy), vz: round2(pr.vz),
+  });
+  p.lastShotAt = t;
+}
+
+function explodeProjectile(room, pr) {
+  const def = PROJLIB.PROJ[pr.k];
+  const ML = mapFor(room);
+  const t = now();
+  io.to(room.key).emit("boom", { id: pr.id, k: pr.k, x: round2(pr.x), y: round2(pr.y), z: round2(pr.z) });
+  const owner = pr.owner && room.players.get(pr.owner.id) === pr.owner ? pr.owner : null;
+  for (const v of [...room.players.values()]) {
+    if (!v.alive || v.protUntil > t) continue;
+    if (owner && v !== owner && isSameTeam(owner, v)) continue;
+    const d = Math.hypot(v.x - pr.x, v.y + 0.9 - pr.y, v.z - pr.z);
+    if (d > def.radius) continue;
+    if (!ML.lineOfSight(pr.x, pr.y + 0.3, pr.z, v.x, v.y + 1.0, v.z) &&
+        !ML.lineOfSight(pr.x, pr.y + 0.3, pr.z, v.x, v.y + 1.6, v.z)) continue;
+    let dmg = Math.round(def.dmg * (1 - d / def.radius));
+    if (v === owner) dmg = Math.round(dmg * 0.5);
+    if (dmg > 0) applyDamage(v, owner, dmg, false, pr.k, d);
+  }
+}
+
+function stepProjectiles(room, dt, t) {
+  if (!room.projectiles.length) return;
+  const ML = mapFor(room);
+  for (let i = room.projectiles.length - 1; i >= 0; i--) {
+    const pr = room.projectiles[i];
+    let boom = PROJLIB.stepProjectile(pr, dt, ML.rayWorld) || t >= pr.fuseAt;
+    if (!boom && pr.k === "rpg") {
+      for (const v of room.players.values()) {
+        if (!v.alive || v === pr.owner || (pr.owner && isSameTeam(pr.owner, v))) continue;
+        if (Math.abs(v.x - pr.x) < 0.55 && Math.abs(v.z - pr.z) < 0.55 && pr.y >= v.y && pr.y <= v.y + 1.9) { boom = true; break; }
+      }
+    }
+    if (boom) { room.projectiles.splice(i, 1); explodeProjectile(room, pr); }
   }
 }
 
@@ -952,7 +1023,19 @@ function tryShoot(p, dir) {
   am.mag--;
   p.nextFire = Math.max(t, p.nextFire) + wdef.interval * 1000;
   cancelProtection(p);
-  fireBullet(p, dir, p.wep);
+  if (wdef.projectile) {
+    spawnProjectile(p, dir, wdef.projectile);
+  } else if (wdef.pellets) {
+    for (let i = 0; i < wdef.pellets; i++) {
+      const dx = dir[0] + gaussish() * wdef.pelletSpread;
+      const dy = dir[1] + gaussish() * wdef.pelletSpread * 0.7;
+      const dz = dir[2] + gaussish() * wdef.pelletSpread;
+      const l = Math.hypot(dx, dy, dz) || 1;
+      fireBullet(p, [dx / l, dy / l, dz / l], p.wep, i);
+    }
+  } else {
+    fireBullet(p, dir, p.wep);
+  }
   return true;
 }
 
@@ -1101,7 +1184,7 @@ function botStep(b, dt, t) {
   }
   const canFight = canFightInRoom(room);
   ai.senseT -= dt;
-  if (ai.senseT <= 0) { ai.senseT = rnd(0.18, 0.3); botSense(b, t); }
+  if (ai.senseT <= 0) { ai.senseT = rnd(0.18, 0.3) * (room.targetBots > 12 ? 1.6 : 1); botSense(b, t); }
 
   const target = ai.target ? room.players.get(ai.target) : null;
   const visible = !!target && target.alive && !isSameTeam(b, target) && t - ai.seenT < 300;
@@ -1443,6 +1526,9 @@ function tick() {
         io.to(room.key).emit("tdm", tdmPayload(room));
       }
     }
+
+    if (hasHumans) stepProjectiles(room, dt, t);
+    else room.projectiles.length = 0;
 
     for (const p of room.players.values()) {
       if (p.reloadEnd && p.reloadEnd <= t) finishReload(p);
@@ -1857,12 +1943,12 @@ function onConnection(sock) {
 //  Boot / attach
 // ----------------------------------------------------------------------------
 async function boot() {
-  if (G.booted) { MAPLIB = G.MAPLIB; MAP1V1 = G.MAP1V1; W = G.W; RANKLIB = G.RANKLIB; return; }
+  if (G.booted) { MAPLIB = G.MAPLIB; MAP1V1 = G.MAP1V1; W = G.W; RANKLIB = G.RANKLIB; PROJLIB = G.PROJLIB; return; }
   MAPLIB = await import(pathToFileURL(path.join(ROOT, "public/js/map.js")).href);
   MAP1V1 = await import(pathToFileURL(path.join(ROOT, "public/js/map1v1.js")).href);
   const wl = await import(pathToFileURL(path.join(ROOT, "public/js/weapons.js")).href);
-  W = wl.WEAPONS; RANKLIB = wl;
-  G.MAPLIB = MAPLIB; G.MAP1V1 = MAP1V1; G.W = W; G.RANKLIB = RANKLIB;
+  W = wl.WEAPONS; RANKLIB = wl; PROJLIB = wl;
+  G.MAPLIB = MAPLIB; G.MAP1V1 = MAP1V1; G.W = W; G.RANKLIB = RANKLIB; G.PROJLIB = PROJLIB;
   loadLeaderboard();
   G.booted = true;
   for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => { flushLeaderboard(); process.exit(0); });

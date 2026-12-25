@@ -73,7 +73,11 @@ export class AudioEngine {
   // ---- gunshots --------------------------------------------------------------------
   gun(weapon, vol = 1, pan = 0) {
     if (!this.ctx || vol < 0.01) return;
-    const echo = weapon === "awp" ? 0.55 : 0.12 * vol;
+    const nowA = this.ctx.currentTime;
+    this._g = (this._g || []).filter((x) => nowA - x < 0.1);
+    if (this._g.length >= 10 && vol < 0.6) return;
+    this._g.push(nowA);
+    const echo = weapon === "awp" || weapon === "rpg" ? 0.55 : 0.12 * vol;
     const o = this._out(vol, pan, echo);
     switch (weapon) {
       case "ak47":
@@ -98,6 +102,19 @@ export class AudioEngine {
         this._tone(o, { type: "square", f0: 760, f1: 180, dur: 0.1, vol: 0.34 });
         this._tone(o, { type: "triangle", f0: 2100, f1: 900, dur: 0.14, vol: 0.14 });
         this._noise(o, { dur: 0.16, vol: 1.0, ftype: "bandpass", f0: 2600, f1: 700, q: 0.9 });
+        break;
+      case "xm1014":
+        this._tone(o, { type: "sine", f0: 120, f1: 35, dur: 0.22, vol: 1.2 });
+        this._noise(o, { dur: 0.2, vol: 1.0, ftype: "bandpass", f0: 1800, f1: 500, q: 0.7 });
+        this._noise(o, { dur: 0.04, vol: 0.8, ftype: "highpass", f0: 3000 });
+        break;
+      case "rpg":
+        this._noise(o, { dur: 0.5, vol: 0.9, ftype: "bandpass", f0: 400, f1: 1800, q: 0.9, attack: 0.02 });
+        this._tone(o, { type: "sawtooth", f0: 90, f1: 40, dur: 0.25, vol: 0.6 });
+        break;
+      case "frag":
+        this._noise(o, { dur: 0.18, vol: 0.45, ftype: "bandpass", f0: 900, f1: 2400, q: 1.2, attack: 0.03 });
+        this._tone(o, { type: "square", f0: 1400, f1: 700, dur: 0.03, vol: 0.3 });
         break;
       case "knife":
         this._noise(o, { dur: 0.2, vol: 0.55, ftype: "bandpass", f0: 500, f1: 2600, q: 1.6, attack: 0.07 });

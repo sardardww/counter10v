@@ -397,6 +397,12 @@
       <input id="setVoiceVol" type="range" min="0" max="100" step="1">
       <label>Microphone permission</label>
       <button type="button" id="btnEnableMic" class="ghost">ALLOW MICROPHONE</button>
+      <label for="setQuality">Graphics quality <span id="setQualityNote"></span></label>
+      <select id="setQuality">
+        <option value="high">High (strong GPU)</option>
+        <option value="balanced">Balanced (recommended)</option>
+        <option value="low">Low (max FPS)</option>
+      </select>
       <h4>CROSSHAIR</h4><span></span>
       <label for="setChColor">Color</label>
       <input id="setChColor" type="color">
