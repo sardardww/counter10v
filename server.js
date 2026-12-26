@@ -58,7 +58,7 @@ const BOT_NAMES = [
   "Dagger", "Reaper", "Warden", "Titan", "Specter", "Ghost",
   "Cipher", "Vector", "Anubis", "Sphinx",
 ];
-const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4", "xm1014", "rpg", "frag"];
+const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4", "xm1014", "rpg", "frag", "drone"];
 
 let MAPLIB = null;
 let MAP1V1 = null;
@@ -272,6 +272,7 @@ function tdmPayload(room) {
 }
 
 function resetTdmMatch(room, announce) {
+  clearRoomProjectiles(room);
   room.teamScore = { T: 0, CT: 0 };
   room.matchPhase = "live";
   room.matchWinner = "";
@@ -367,10 +368,12 @@ function assignBombCarrier(room) {
 function startBombRound(room, announceText) {
   const b = room.bomb;
   if (roomHumanCount(room) === 0) {
+    clearRoomProjectiles(room);
     room.teamScore = { CT: 0, T: 0 };
     Object.assign(b, freshBombState());
     return;
   }
+  clearRoomProjectiles(room);
   const t = now();
   const tc = teamCounts(room);
   b.phase = "freeze";
@@ -523,6 +526,7 @@ function makePlayer(room, { name, skin, bot, sock, team }) {
     reloadEnd: 0, reloadWep: null, nextFire: 0, hist: [], lastState: now(), budget: 3, lastCorr: 0, lastChat: 0,
     stat: null, ai: null, vx: 0, vy: 0, vz: 0, onGround: true, h: 1.8, lastShotAt: 0,
     hasBomb: false, spawnPos: { x: 0, y: 0, z: 0 },
+    activeDroneId: 0,
     voiceReady: false, voiceCh: "",
   };
   if (!bot) { p.stat = statFor(name); p.elo = p.stat.elo; }
@@ -590,6 +594,7 @@ function spawnPlayer(p, slotIndex) {
   p.nextFire = now() + 300;
   p.hist = [];
   p.budget = 3.5; p.lastState = now();
+  p.activeDroneId = 0;
   if (p.wep === "c4" && !p.hasBomb) p.wep = p.team === "CT" ? "m4a1" : "ak47";
   if (p.bot) { p.wep = botPickWeapon(p, 20); initBotAI(p); }
   if (io) io.to(room.key).emit("spawn", { id: p.id, x: round2(p.x), y: round2(p.y), z: round2(p.z), yaw: round2(p.yaw) });
@@ -766,6 +771,7 @@ function startDuelRound(room, announce) {
   room.matchPhase = "freeze";
   room.matchEndsAt = now() + DUEL_FREEZE_MS;
   room.matchWinner = "";
+  clearRoomProjectiles(room);
   let ctI = 0, tI = 0;
   for (const p of room.players.values()) {
     p.respawnAt = 0;
@@ -809,6 +815,7 @@ function applyDamage(victim, attacker, dmg, hs, weaponId, dist) {
 function killPlayer(victim, killer, weaponId, hs, dist) {
   if (!victim.alive) return;
   const room = victim.room;
+  releasePlayerDrone(victim);
 
   // If bomb carrier or defuser dies in Bomb mode, drop C4 / stop defuse
   if (room.mode === "bomb") {
@@ -917,13 +924,35 @@ function fireBullet(shooter, dir, weaponId, pelletIdx = 0) {
     else if (tb !== null) tt = tb;
     if (tt !== null && tt < bestT) { bestT = tt; hit = { v, hs }; }
   }
+  // Mid-air drone shoot-down counterplay
+  for (let i = 0; i < room.projectiles.length; i++) {
+    const pr = room.projectiles[i];
+    if (pr.k !== "drone") continue;
+    if (pr.owner === shooter || (pr.owner && isSameTeam(shooter, pr.owner))) continue;
+    const td = rayAABB(
+      ox, oy, oz, dx, dy, dz,
+      [pr.x - 0.42, pr.y - 0.32, pr.z - 0.42],
+      [pr.x + 0.42, pr.y + 0.32, pr.z + 0.42],
+      bestT
+    );
+    if (td !== null && td < bestT) { bestT = td; hit = { drone: pr }; }
+  }
   const ex = ox + dx * bestT, ey = oy + dy * bestT, ez = oz + dz * bestT;
   const msg = {
     a: shooter.id, w: weaponId, o: [round2(ox), round2(oy), round2(oz)], e: [round2(ex), round2(ey), round2(ez)],
-    n: world && !hit ? [world.nx, world.ny, world.nz] : [0, 1, 0], k: hit ? "player" : world ? world.kind : "none",
+    n: world && !hit ? [world.nx, world.ny, world.nz] : [0, 1, 0], k: (hit && hit.v) ? "player" : (hit && hit.drone) ? "stone" : world ? world.kind : "none",
   };
   if (pelletIdx) msg.pi = pelletIdx;
-  if (hit) {
+  let destroyedDrone = null;
+  if (hit && hit.drone) {
+    let raw = wdef.dmg;
+    if (wdef.falloff) {
+      raw = Math.round(raw * clamp(1 - Math.max(0, bestT - wdef.falloff[0]) / wdef.falloff[1], 0.2, 1));
+    }
+    hit.drone.hp -= raw;
+    msg.dh = { id: hit.drone.id, hp: Math.max(0, hit.drone.hp), dmg: raw };
+    if (hit.drone.hp <= 0) destroyedDrone = hit.drone;
+  } else if (hit) {
     let raw = hit.hs ? wdef.hs : wdef.dmg;
     if (wdef.falloff) {
       raw = Math.round(raw * clamp(1 - Math.max(0, bestT - wdef.falloff[0]) / wdef.falloff[1], 0.2, 1));
@@ -932,6 +961,22 @@ function fireBullet(shooter, dir, weaponId, pelletIdx = 0) {
     msg.h = { v: hit.v.id, hs: hit.hs, dmg, hp: Math.max(0, hit.v.hp) };
   }
   io.to(room.key).emit("shot", msg);
+  if (destroyedDrone) {
+    const idx = room.projectiles.indexOf(destroyedDrone);
+    if (idx >= 0) {
+      room.projectiles.splice(idx, 1);
+      if (destroyedDrone.owner && destroyedDrone.owner.activeDroneId === destroyedDrone.id) {
+        destroyedDrone.owner.activeDroneId = 0;
+      }
+      if (!shooter.bot && shooter.stat) {
+        shooter.stat.elo += 10;
+        shooter.elo = shooter.stat.elo;
+        scheduleSave();
+        if (shooter.sock) shooter.sock.emit("elo", { elo: shooter.elo, delta: 10 });
+      }
+      explodeProjectile(room, destroyedDrone, true, shooter.name);
+    }
+  }
   shooter.lastShotAt = t;
   if (pelletIdx === 0) {
     for (const b of room.players.values()) {
@@ -940,6 +985,21 @@ function fireBullet(shooter, dir, weaponId, pelletIdx = 0) {
       if (Math.hypot(b.x - shooter.x, b.z - shooter.z) < 35 && !b.ai.target) b.ai.heard = { x: shooter.x, y: shooter.y, z: shooter.z, t };
     }
   }
+}
+
+function clearRoomProjectiles(room) {
+  if (!room) return;
+  const had = room.projectiles.length > 0;
+  room.projectiles.length = 0;
+  for (const q of room.players.values()) q.activeDroneId = 0;
+  if (had && io) io.to(room.key).emit("proj:clear");
+}
+
+function releasePlayerDrone(p) {
+  if (!p || !p.activeDroneId) return;
+  const pr = p.room.projectiles.find((x) => x.id === p.activeDroneId);
+  if (pr) pr.steered = false;
+  p.activeDroneId = 0;
 }
 
 function spawnProjectile(p, dir, k, opt) {
@@ -956,29 +1016,45 @@ function spawnProjectile(p, dir, k, opt) {
     owner: p,
     born: t,
     fuseAt: t + def.fuse * 1000,
+    hp: def.hp || 0,
     directId: 0,
     bonked: new Set(),
   };
+  if (k === "drone") p.activeDroneId = pr.id;
   room.projectiles.push(pr);
-  io.to(room.key).emit("proj", {
+  const msg = {
     id: pr.id, k, a: p.id,
     x: round2(pr.x), y: round2(pr.y), z: round2(pr.z),
     vx: round2(pr.vx), vy: round2(pr.vy), vz: round2(pr.vz),
-  });
+  };
+  if (k === "drone") {
+    msg.yaw = round2(pr.yaw);
+    msg.pitch = round2(pr.pitch);
+    msg.hp = pr.hp;
+  }
+  io.to(room.key).emit("proj", msg);
   p.lastShotAt = t;
 }
 
-function explodeProjectile(room, pr) {
+function explodeProjectile(room, pr, shotDown = false, byName = "") {
   const def = PROJLIB.PROJ[pr.k];
   const ML = mapFor(room);
   const t = now();
   const owner = pr.owner && room.players.get(pr.owner.id) === pr.owner ? pr.owner : null;
+  if (pr.owner && pr.owner.activeDroneId === pr.id) pr.owner.activeDroneId = 0;
   const nx = pr.nx || 0, ny = pr.ny ?? 1, nz = pr.nz || 0;
-  io.to(room.key).emit("boom", {
+  const radius = shotDown ? 2.6 : def.radius;
+  const maxDmg = shotDown ? 55 : def.dmg;
+  const boomMsg = {
     id: pr.id, k: pr.k, a: owner ? owner.id : 0, t: owner ? owner.team : "",
     x: round2(pr.x), y: round2(pr.y), z: round2(pr.z),
     nx: round2(nx), ny: round2(ny), nz: round2(nz),
-  });
+  };
+  if (shotDown) {
+    boomMsg.shotDown = 1;
+    boomMsg.by = byName;
+  }
+  io.to(room.key).emit("boom", boomMsg);
   // Alert nearby enemy bots to the explosion sound
   for (const b of room.players.values()) {
     if (!b.bot || !b.alive || !b.ai) continue;
@@ -987,7 +1063,7 @@ function explodeProjectile(room, pr) {
       b.ai.heard = { x: pr.x, y: pr.y, z: pr.z, t };
     }
   }
-  const knockR = def.radius * 1.15;
+  const knockR = radius * 1.15;
   for (const v of [...room.players.values()]) {
     if (!v.alive || v.protUntil > t) continue;
     if (owner && v !== owner && isSameTeam(owner, v)) continue;
@@ -997,7 +1073,7 @@ function explodeProjectile(room, pr) {
       // Allow blast knockback / rocket-jumping without anti-speedhack rubber-banding
       v.budget = Math.max(v.budget, 7.5);
       if (v.bot) {
-        const kf = (1 - d / knockR) * (def.knock || 10);
+        const kf = (1 - d / knockR) * (shotDown ? 5 : (def.knock || 10));
         const dl = d || 1;
         v.vx += (dx / dl) * kf * 0.7;
         v.vz += (dz / dl) * kf * 0.7;
@@ -1006,12 +1082,12 @@ function explodeProjectile(room, pr) {
       }
     }
     let dmg = 0;
-    if (v.id === pr.directId) {
-      dmg = def.dmg;
-    } else if (d <= def.radius) {
+    if (v.id === pr.directId && !shotDown) {
+      dmg = maxDmg;
+    } else if (d <= radius) {
       if (ML.lineOfSight(pr.x, pr.y + 0.25, pr.z, v.x, v.y + 1.0, v.z) ||
           ML.lineOfSight(pr.x, pr.y + 0.25, pr.z, v.x, v.y + 1.6, v.z)) {
-        dmg = Math.round(def.dmg * Math.pow(1 - d / def.radius, 0.85));
+        dmg = Math.round(maxDmg * Math.pow(1 - d / radius, 0.85));
       }
     }
     if (v === owner) dmg = Math.round(dmg * 0.42);
@@ -1022,25 +1098,28 @@ function explodeProjectile(room, pr) {
 function stepProjectiles(room, dt, t) {
   if (!room.projectiles.length) return;
   const ML = mapFor(room);
+  const bounds = room.mode === "1v1" ? { x: 17.4, z: 11.4 } : { x: 68.4, z: 68.4 };
+  const droneSync = [];
   for (let i = room.projectiles.length - 1; i >= 0; i--) {
     const pr = room.projectiles[i];
     const ox = pr.x, oy = pr.y, oz = pr.z;
-    let boom = PROJLIB.stepProjectile(pr, dt, ML.rayWorld) || t >= pr.fuseAt;
+    let boom = PROJLIB.stepProjectile(pr, dt, ML.rayWorld, null, bounds) || t >= pr.fuseAt;
     const sx = pr.x - ox, sy = pr.y - oy, sz = pr.z - oz;
     const segLen = Math.hypot(sx, sy, sz);
     const ux = segLen > 1e-4 ? sx / segLen : 0;
     const uy = segLen > 1e-4 ? sy / segLen : 0;
     const uz = segLen > 1e-4 ? sz / segLen : 0;
 
-    if (pr.k === "rpg") {
+    if (pr.k === "rpg" || pr.k === "drone") {
+      const hr = pr.k === "drone" ? 0.52 : 0.48;
       let bestT = segLen + 1;
       let hitV = null;
       for (const v of room.players.values()) {
         if (!v.alive || v === pr.owner || v.protUntil > t) continue;
         if (pr.owner && isSameTeam(pr.owner, v)) continue;
         const h = v.crouch ? 1.25 : 1.88;
-        const bMin = [v.x - 0.48, v.y, v.z - 0.48];
-        const bMax = [v.x + 0.48, v.y + h, v.z + 0.48];
+        const bMin = [v.x - hr, v.y, v.z - hr];
+        const bMax = [v.x + hr, v.y + h, v.z + hr];
         const inside = ox >= bMin[0] && ox <= bMax[0] && oy >= bMin[1] && oy <= bMax[1] && oz >= bMin[2] && oz <= bMax[2];
         const th = inside ? 0 : (segLen > 1e-4 ? rayAABB(ox, oy, oz, ux, uy, uz, bMin, bMax, segLen) : null);
         if (th !== null && th < bestT) { bestT = th; hitV = v; }
@@ -1082,13 +1161,26 @@ function stepProjectiles(room, dt, t) {
       }
     }
 
-    if (boom) { room.projectiles.splice(i, 1); explodeProjectile(room, pr); }
+    if (boom) {
+      room.projectiles.splice(i, 1);
+      explodeProjectile(room, pr);
+    } else if (pr.k === "drone") {
+      droneSync.push([
+        pr.id, round2(pr.x), round2(pr.y), round2(pr.z),
+        round2(pr.yaw), round2(pr.pitch), pr.thr | 0,
+        Math.max(0, Math.round(pr.hp)), pr.steered === false ? 0 : 1,
+      ]);
+    }
+  }
+  if (droneSync.length && io) {
+    io.to(room.key).volatile.emit("drone:sync", droneSync);
   }
 }
 
 function tryShoot(p, dir, opt) {
   const t = now();
   if (!p.alive || !canFightInRoom(p.room)) return false;
+  if (p.activeDroneId && p.room.projectiles.some((x) => x.id === p.activeDroneId)) return false;
   if (p.mode === "bomb" && p.room.bomb.defusing && p.room.bomb.defusing.id === p.id) {
     p.room.bomb.defusing = null;
     broadcastBomb(p.room);
@@ -1808,6 +1900,7 @@ function onConnection(sock) {
       return;
     }
     const room = p.room;
+    releasePlayerDrone(p);
     if (room.mode === "bomb") {
       if (room.bomb.carrierId === p.id) dropBombFromPlayer(p, false);
       if (room.bomb.planting && room.bomb.planting.id === p.id) room.bomb.planting = null;
@@ -1968,9 +2061,36 @@ function onConnection(sock) {
   });
   sock.on("melee", (d) => { if (p && d) doMelee(p, d.kind === "stab" ? "stab" : "slash"); });
   sock.on("reload", () => { if (p) startReload(p); });
+  sock.on("drone:steer", (d) => {
+    if (!p || !p.alive || !d || p.activeDroneId !== d.id) return;
+    const pr = p.room.projectiles.find((x) => x.id === d.id);
+    if (!pr || pr.k !== "drone" || pr.steered === false) return;
+    pr.tYaw = num(d.yaw, pr.tYaw);
+    pr.tPitch = clamp(num(d.pitch, pr.tPitch), -1.48, 1.48);
+    pr.thr = clamp(Math.trunc(num(d.thr, 0)), -1, 1);
+  });
+
+  sock.on("drone:cmd", (d) => {
+    if (!p || !d || p.activeDroneId !== d.id) return;
+    const idx = p.room.projectiles.findIndex((x) => x.id === d.id);
+    if (idx < 0) { p.activeDroneId = 0; return; }
+    const pr = p.room.projectiles[idx];
+    if (d.act === "exit") {
+      releasePlayerDrone(p);
+      io.to(p.room.key).emit("drone:link", { id: pr.id, steered: 0 });
+    } else if (d.act === "detonate") {
+      if (!p.alive || !canFightInRoom(p.room)) return;
+      if (now() - pr.born < (PROJLIB.PROJ.drone.armMs || 350)) return;
+      p.room.projectiles.splice(idx, 1);
+      p.activeDroneId = 0;
+      explodeProjectile(p.room, pr, false);
+    }
+  });
+
   sock.on("switch", (d) => {
     if (!p || !p.alive || !d || !W[d.w] || d.w === p.wep) return;
     if (d.w === "c4" && !p.hasBomb) return;
+    releasePlayerDrone(p);
     p.wep = d.w; p.reloadEnd = 0;
     p.nextFire = Math.max(p.nextFire, now() + 250);
   });
@@ -2002,6 +2122,7 @@ function onConnection(sock) {
   sock.on("disconnect", () => {
     if (!p) return;
     const room = p.room;
+    releasePlayerDrone(p);
     if (room.mode === "bomb") {
       if (room.bomb.carrierId === p.id) dropBombFromPlayer(p, false);
       if (room.bomb.planting && room.bomb.planting.id === p.id) room.bomb.planting = null;

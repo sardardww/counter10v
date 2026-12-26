@@ -117,6 +117,11 @@ export class AudioEngine {
         this._noise(o, { dur: 0.18, vol: 0.45, ftype: "bandpass", f0: 900, f1: 2400, q: 1.2, attack: 0.03 });
         this._tone(o, { type: "square", f0: 1400, f1: 700, dur: 0.03, vol: 0.3 });
         break;
+      case "drone":
+        this._tone(o, { type: "sine", f0: 150, f1: 58, dur: 0.16, vol: 0.7 });
+        this._tone(o, { type: "triangle", f0: 920, f1: 1850, dur: 0.14, vol: 0.3, delay: 0.03 });
+        this._noise(o, { dur: 0.28, vol: 0.55, ftype: "bandpass", f0: 600, f1: 2200, q: 1.4, attack: 0.04 });
+        break;
       case "knife":
         this._noise(o, { dur: 0.2, vol: 0.55, ftype: "bandpass", f0: 500, f1: 2600, q: 1.6, attack: 0.07 });
         this._noise(o, { dur: 0.12, vol: 0.4, ftype: "bandpass", f0: 2600, f1: 600, q: 1.6, delay: 0.1 });
@@ -292,6 +297,43 @@ export class AudioEngine {
     if (!this.ctx) return;
     const o = this._out(0.22, 0);
     this._tone(o, { type: "sine", f0: on ? 1250 : 950, f1: on ? 1650 : 720, dur: 0.045, vol: 0.5 });
+  }
+  updateDroneHum(active, vol = 0, pan = 0, pitchMul = 1) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    if (!this._droneNode) {
+      if (!active || vol < 0.01) return;
+      const o1 = this.ctx.createOscillator();
+      const o2 = this.ctx.createOscillator();
+      const bp = this.ctx.createBiquadFilter();
+      const g = this.ctx.createGain();
+      const p = this.ctx.createStereoPanner ? this.ctx.createStereoPanner() : null;
+      o1.type = "sawtooth"; o1.frequency.value = 148;
+      o2.type = "triangle"; o2.frequency.value = 296;
+      bp.type = "bandpass"; bp.frequency.value = 620; bp.Q.value = 1.6;
+      g.gain.value = 0.0001;
+      o1.connect(bp); o2.connect(bp); bp.connect(g);
+      if (p) { g.connect(p); p.connect(this.master); }
+      else { g.connect(this.master); }
+      o1.start(); o2.start();
+      this._droneNode = { o1, o2, bp, g, p };
+    }
+    const d = this._droneNode;
+    if (active && vol >= 0.01) {
+      const pm = Math.max(0.65, Math.min(1.65, pitchMul));
+      d.o1.frequency.setTargetAtTime(148 * pm, t, 0.06);
+      d.o2.frequency.setTargetAtTime(296 * pm, t, 0.06);
+      d.bp.frequency.setTargetAtTime(520 + 280 * pm, t, 0.06);
+      if (d.p) d.p.pan.setTargetAtTime(Math.max(-1, Math.min(1, pan || 0)), t, 0.05);
+      d.g.gain.setTargetAtTime(Math.min(0.32, vol * 0.28), t, 0.06);
+    } else {
+      d.g.gain.setTargetAtTime(0.0001, t, 0.08);
+    }
+  }
+  droneStatic() {
+    if (!this.ctx) return;
+    const o = this._out(0.55, 0);
+    this._noise(o, { dur: 0.14, vol: 0.85, ftype: "bandpass", f0: 2100, f1: 750, q: 0.7 });
   }
 
   // distance based volume + stereo pan for a world sound

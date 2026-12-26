@@ -4,7 +4,7 @@
 //  The stat tables are pure data; THREE is always passed in by the caller.
 // ============================================================================
 
-export const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4", "xm1014", "rpg", "frag"];
+export const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4", "xm1014", "rpg", "frag", "drone"];
 
 function pattern(n, p0, p1, yawAmp, seedShift) {
   const out = [];
@@ -81,16 +81,45 @@ export const WEAPONS = {
     zoom: [1, 1.2], scopeKind: "grenade", scopeLabel: "ARC SIGHT", hideVM: false, adsPos: [0.06, -0.155, -0.36], scopedSpread: 0, scopedMove: 0, scopedRecoilMul: 1,
     recoil: [{ p: 0, y: 0 }], recoilRecover: 8, kickBack: 0.05, color: 0x6b8e23,
   },
+  drone: {
+    id: "drone", slot: 0, name: "FPV Strike Drone", mag: 1, reserve: 1, rpm: 24, auto: false, reload: 3.2, speed: 0.86,
+    dmg: 165, hs: 165, armorPen: 1, range: 0, projectile: "drone", noFlash: true,
+    spreadStand: 0, spreadMove: 0, spreadAir: 0, spreadPerShot: 0, spreadMax: 0, freeShots: 0, crouchMul: 1,
+    zoom: [1, 1.35], scopeKind: "drone", scopeLabel: "RECON LINK", hideVM: false, adsPos: [0, -0.11, -0.31], scopedSpread: 0, scopedMove: 0, scopedRecoilMul: 1,
+    recoil: [{ p: 0.02, y: 0 }], recoilRecover: 8, kickBack: 0.06, color: 0x38bdf8,
+  },
 };
 for (const w of Object.values(WEAPONS)) if (!w.interval) w.interval = 60 / w.rpm;
 
 export const PROJ = {
   rpg:  { speed: 26, maxSpeed: 58, accel: 68, grav: 3.8, drag: 0,    radius: 6.8, bodyR: 0.08, dmg: 175, knock: 12.5, fuse: 4.5, bounce: false },
   frag: { speed: 21, upBoost: 2.6,            grav: 21,  drag: 0.28, radius: 6.4, bodyR: 0.11, dmg: 140, knock: 9.5,  fuse: 2.0, bounce: true },
+  drone: {
+    speed: 19, boostSpeed: 31, slowSpeed: 11.5, accel: 32,
+    turnRate: 2.9, boostTurnRate: 2.0, grav: 0,
+    radius: 6.6, bodyR: 0.16, dmg: 165, knock: 12.0,
+    hp: 45, armMs: 350, fuse: 9.0, guided: true, bounce: false,
+  },
 };
 
 export function calcProjLaunch(k, px, eyeY, pz, dir, pvx = 0, pvz = 0) {
   const def = PROJ[k];
+  if (k === "drone") {
+    const yaw = Math.atan2(-dir[0], -dir[2]);
+    const pitch = Math.asin(Math.max(-0.98, Math.min(0.98, dir[1])));
+    return {
+      k,
+      x: px + dir[0] * 0.75,
+      y: eyeY + dir[1] * 0.75 - 0.04,
+      z: pz + dir[2] * 0.75,
+      vx: dir[0] * def.speed,
+      vy: dir[1] * def.speed,
+      vz: dir[2] * def.speed,
+      yaw, pitch, tYaw: yaw, tPitch: pitch,
+      thr: 0, spd: def.speed, steered: true,
+      nx: 0, ny: 1, nz: 0,
+    };
+  }
   const inherit = k === "frag" ? 0.38 : 0.1;
   return {
     k,
@@ -104,23 +133,46 @@ export function calcProjLaunch(k, px, eyeY, pz, dir, pvx = 0, pvz = 0) {
   };
 }
 
-// Mutates pr {k,x,y,z,vx,vy,vz,nx,ny,nz}; returns true when an RPG impacts.
-export function stepProjectile(pr, dt, rayWorld, onBounce) {
+// Mutates pr {k,x,y,z,vx,vy,vz,nx,ny,nz}; returns true when an RPG or drone impacts.
+export function stepProjectile(pr, dt, rayWorld, onBounce, bounds) {
   const def = PROJ[pr.k];
-  // Rocket motor acceleration (RPG-7 ramps from launch speed up to maxSpeed)
-  if (def.accel) {
-    const sp = Math.hypot(pr.vx, pr.vy, pr.vz);
-    if (sp > 1e-4 && sp < def.maxSpeed) {
-      const s = Math.min(def.maxSpeed, sp + def.accel * dt) / sp;
-      pr.vx *= s; pr.vy *= s; pr.vz *= s;
+  if (def.guided) {
+    if (pr.steered !== false) {
+      const dyaw = (((pr.tYaw ?? pr.yaw) - pr.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+      const maxTurn = (pr.thr > 0 ? def.boostTurnRate : def.turnRate) * dt;
+      pr.yaw += Math.max(-maxTurn, Math.min(maxTurn, dyaw));
+      const dpitch = Math.max(-1.48, Math.min(1.48, pr.tPitch ?? pr.pitch)) - pr.pitch;
+      pr.pitch = Math.max(-1.48, Math.min(1.48, pr.pitch + Math.max(-maxTurn, Math.min(maxTurn, dpitch))));
+      const wantSpd = pr.thr > 0 ? def.boostSpeed : pr.thr < 0 ? def.slowSpeed : def.speed;
+      const curSpd = pr.spd ?? def.speed;
+      pr.spd = curSpd + Math.max(-def.accel * dt, Math.min(def.accel * dt, wantSpd - curSpd));
+      const cp = Math.cos(pr.pitch);
+      const fx = -Math.sin(pr.yaw) * cp;
+      const fy = Math.sin(pr.pitch);
+      const fz = -Math.cos(pr.yaw) * cp;
+      const blend = Math.min(1, dt * 14);
+      pr.vx += (fx * pr.spd - pr.vx) * blend;
+      pr.vy += (fy * pr.spd - pr.vy) * blend;
+      pr.vz += (fz * pr.spd - pr.vz) * blend;
+    } else {
+      pr.vy -= 4.5 * dt;
     }
+  } else {
+    // Rocket motor acceleration (RPG-7 ramps from launch speed up to maxSpeed)
+    if (def.accel) {
+      const sp = Math.hypot(pr.vx, pr.vy, pr.vz);
+      if (sp > 1e-4 && sp < def.maxSpeed) {
+        const s = Math.min(def.maxSpeed, sp + def.accel * dt) / sp;
+        pr.vx *= s; pr.vy *= s; pr.vz *= s;
+      }
+    }
+    // Air drag + gravity
+    if (def.drag) {
+      const dMul = Math.max(0, 1 - def.drag * dt);
+      pr.vx *= dMul; pr.vy *= dMul; pr.vz *= dMul;
+    }
+    pr.vy -= def.grav * dt;
   }
-  // Air drag + gravity
-  if (def.drag) {
-    const dMul = Math.max(0, 1 - def.drag * dt);
-    pr.vx *= dMul; pr.vy *= dMul; pr.vz *= dMul;
-  }
-  pr.vy -= def.grav * dt;
 
   const rPad = def.bodyR || 0.08;
   let rem = dt;
@@ -192,6 +244,19 @@ export function stepProjectile(pr, dt, rayWorld, onBounce) {
     const f = Math.max(0, 1 - 4 * dt);
     pr.vx *= f; pr.vz *= f;
   }
+  if (def.guided) {
+    if (pr.y > 36) {
+      pr.y = 36;
+      if (pr.vy > 0) pr.vy = 0;
+      if (pr.pitch > 0) pr.pitch = 0;
+    }
+    const limX = (bounds && bounds.x) || 68.4;
+    const limZ = (bounds && bounds.z) || 68.4;
+    if (pr.x < -limX) { pr.x = -limX; if (pr.vx < 0) pr.vx = 0; }
+    else if (pr.x > limX) { pr.x = limX; if (pr.vx > 0) pr.vx = 0; }
+    if (pr.z < -limZ) { pr.z = -limZ; if (pr.vz < 0) pr.vz = 0; }
+    else if (pr.z > limZ) { pr.z = limZ; if (pr.vz > 0) pr.vz = 0; }
+  }
   return false;
 }
 
@@ -231,6 +296,7 @@ export const WEAPON_ICONS = {
   xm1014: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M1 7h9l2-2h10l1 1h22v2H23v2h-2l-2 1h-3l-1 4h-3l1-4H9L6 11H1z M23 9h16v2H23z"/></svg>',
   rpg: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M2 6h30v4H2z M32 4l6 1 6 3-6 3-6 1z M10 10h3v4h-3z M20 10h3v4h-3z"/></svg>',
   frag: '<svg class="wicon" viewBox="0 0 48 16"><circle cx="22" cy="9" r="6" fill="currentColor"/><rect x="20" y="1" width="6" height="3" fill="currentColor"/><rect x="26" y="3" width="5" height="2" fill="currentColor"/></svg>',
+  drone: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M18 6h12l3 2-3 2H18l-3-2z M8 4h10v2H8z M30 4h10v2H30z M6 2h12v1.5H6z M30 2h12v1.5H30z M12 10h24v1.8H12z M22 10h4v3h-4z"/></svg>',
   fall: '<svg class="wicon" viewBox="0 0 48 16"><path fill="currentColor" d="M20 2h8v4l4 6h-6v2h-4v-2h-6l4-6z"/></svg>',
 };
 export const HEADSHOT_ICON = '<svg class="wicon hs" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="8" r="1.8" fill="currentColor"/><path d="M8 0v4M8 12v4M0 8h4M12 8h4" stroke="currentColor" stroke-width="1.5"/></svg>';
@@ -386,6 +452,20 @@ export function buildGunModel(THREE, id) {
     g.add(mkBox(THREE, 0.02, 0.09, 0.03, METAL, 0.05, 0.02, -0.1));
     g.add(mkBox(THREE, 0.035, 0.035, 0.01, 0xc0c0c0, -0.04, 0.08, -0.1, { noOutline: true }));
     muzzleZ = -0.15;
+  } else if (id === "drone") {
+    // Rugged FPV tablet controller + docked strike drone munition
+    g.add(mkBox(THREE, 0.22, 0.13, 0.04, 0x1e242c, 0, 0, -0.12));
+    g.add(mkBox(THREE, 0.16, 0.085, 0.01, 0x10b981, 0, 0.006, -0.145, { noOutline: true }));
+    g.add(mkBox(THREE, 0.012, 0.14, 0.012, DARK, -0.075, 0.12, -0.12));
+    g.add(mkBox(THREE, 0.012, 0.14, 0.012, DARK, 0.075, 0.12, -0.12));
+    g.add(mkBox(THREE, 0.022, 0.022, 0.02, 0x475569, -0.085, -0.035, -0.09));
+    g.add(mkBox(THREE, 0.022, 0.022, 0.02, 0x475569, 0.085, -0.035, -0.09));
+    const warhead = new THREE.Group();
+    warhead.add(mkBox(THREE, 0.09, 0.05, 0.16, 0x475569, 0, 0.04, -0.34));
+    warhead.add(mkBox(THREE, 0.26, 0.012, 0.035, DARK, 0, 0.045, -0.34));
+    warhead.add(mkBox(THREE, 0.03, 0.03, 0.03, 0x38bdf8, 0, 0.04, -0.43, { noOutline: true }));
+    g.add(warhead); parts.warhead = warhead;
+    muzzleZ = -0.45;
   } else {
     // knife
     g.add(mkBox(THREE, 0.012, 0.07, 0.3, 0xe5ecf2, 0, 0.0, -0.22, { rx: 0 }));
@@ -427,7 +507,7 @@ export class ViewModel {
       const rArm = mkBox(THREE, 0.085, 0.085, 0.5, skinColor, 0.05, -0.16, 0.34, { rx: -0.35, ry: -0.12 });
       const rHand = mkBox(THREE, 0.075, 0.08, 0.1, skin, 0.0, -0.06, 0.07);
       holder.add(rArm, rHand);
-      if (id === "c4") {
+      if (id === "c4" || id === "drone") {
         const lArm = mkBox(THREE, 0.085, 0.085, 0.48, skinColor, -0.16, -0.18, 0.22, { rx: -0.28, ry: 0.28 });
         const lHand = mkBox(THREE, 0.075, 0.08, 0.1, skin, -0.08, -0.06, -0.1);
         holder.add(lArm, lHand);

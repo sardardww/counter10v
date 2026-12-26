@@ -1315,6 +1315,73 @@ table.lb td.empty { text-align: center; color: var(--subtle); padding: 22px; }
   background: radial-gradient(circle at center, transparent 0, transparent 54%, rgba(6, 18, 8, 0.34) 100%);
 }
 #scope[data-kind="grenade"] .scope-meta { color: #86efac; border-color: rgba(74, 222, 128, 0.4); }
+#scope[data-kind="drone"] {
+  background: radial-gradient(circle at center, rgba(16, 185, 129, 0.06) 0, rgba(6, 30, 42, 0.16) 60%, rgba(2, 12, 18, 0.62) 100%);
+}
+#scope[data-kind="drone"] .scope-meta { color: #38bdf8; border-color: rgba(56, 189, 248, 0.45); }
+
+/* FPV Strike Drone Camera Feed HUD */
+.drone-hud { position: absolute; inset: 0; pointer-events: none; z-index: 12; color: #7dd3fc; font-family: var(--mono); }
+.dh-scan {
+  position: absolute; inset: 0;
+  background:
+    repeating-linear-gradient(0deg, rgba(16, 185, 129, 0.045) 0 1px, transparent 1px 4px),
+    radial-gradient(ellipse at center, transparent 54%, rgba(2, 10, 16, 0.72) 100%);
+}
+.dh-corner { position: absolute; width: 38px; height: 38px; border: 2px solid rgba(56, 189, 248, 0.78); }
+.dh-corner.tl { left: 26px; top: 26px; border-right: 0; border-bottom: 0; }
+.dh-corner.tr { right: 26px; top: 26px; border-left: 0; border-bottom: 0; }
+.dh-corner.bl { left: 26px; bottom: 26px; border-right: 0; border-top: 0; }
+.dh-corner.br { right: 26px; bottom: 26px; border-left: 0; border-top: 0; }
+.dh-top {
+  position: absolute; left: 50%; top: 28px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
+  padding: 6px 14px; border-radius: 999px;
+  background: rgba(4, 12, 20, 0.76); border: 1px solid rgba(56, 189, 248, 0.42);
+  font-size: 11px; font-weight: 800; letter-spacing: 0.1em; white-space: nowrap;
+}
+.dh-rec { display: inline-flex; align-items: center; gap: 6px; color: #fca5a5; }
+.dh-rec i { width: 8px; height: 8px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 8px #ef4444; animation: droneRec 0.9s steps(2, start) infinite; }
+@keyframes droneRec { to { opacity: 0.25; } }
+.dh-pill { padding: 2px 8px; border-radius: 999px; background: rgba(56, 189, 248, 0.14); color: #e0f2fe; font-variant-numeric: tabular-nums; }
+.dh-pill.armed { background: rgba(244, 63, 94, 0.24); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.45); }
+.dh-pill.hp { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+.dh-fuel {
+  position: absolute; left: 50%; top: 68px; transform: translateX(-50%);
+  width: 240px; height: 5px; border-radius: 99px;
+  background: rgba(255, 255, 255, 0.14); overflow: hidden;
+}
+.dh-fuel-fill { width: 100%; height: 100%; background: linear-gradient(90deg, #f43f5e, #fbbf24 35%, #38bdf8 100%); transform-origin: left center; transform: scaleX(1); }
+.dh-center { position: absolute; left: 50%; top: 50%; width: 92px; height: 2px; transform: translate(-50%, -50%); }
+.dh-tick { position: absolute; top: 0; width: 26px; height: 2px; background: rgba(125, 211, 252, 0.85); }
+.dh-tick.l { left: 0; }
+.dh-tick.r { right: 0; }
+.dh-dot { position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; background: #38bdf8; box-shadow: 0 0 8px #38bdf8; }
+.dh-warn {
+  position: absolute; left: 50%; top: 22%; transform: translateX(-50%);
+  padding: 6px 14px; border-radius: 6px;
+  background: rgba(159, 18, 57, 0.88); border: 1px solid #fb7185;
+  color: #fff; font-size: 11.5px; font-weight: 800; letter-spacing: 0.08em;
+}
+.dh-locks { position: absolute; inset: 0; pointer-events: none; }
+.dlock {
+  position: absolute; width: 20px; height: 20px;
+  border: 2px solid #f43f5e;
+  transform: translate(-50%, -50%) rotate(45deg);
+  box-shadow: 0 0 10px rgba(244, 63, 94, 0.65);
+}
+.dh-foot {
+  position: absolute; left: 50%; bottom: 26px; transform: translateX(-50%);
+  padding: 6px 14px; border-radius: 999px;
+  background: rgba(4, 12, 20, 0.72); border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #bae6fd; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; white-space: nowrap;
+}
+.drone-static {
+  position: absolute; inset: 0; z-index: 15; pointer-events: none;
+  background:
+    repeating-linear-gradient(0deg, rgba(255,255,255,0.28) 0 2px, rgba(0,0,0,0.45) 2px 5px),
+    repeating-linear-gradient(90deg, rgba(56,189,248,0.18) 0 3px, rgba(0,0,0,0.35) 3px 8px);
+}
 #hurt { position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, rgba(244,63,94,0) 40%, rgba(244,63,94,.65) 100%); }
 #hurtDirWrap { position: absolute; left: 50%; top: 50%; width: 0; height: 0; }
 #hurtDir { position: absolute; left: -90px; top: -190px; width: 180px; height: 190px; transform-origin: 90px 190px; opacity: 0; }
@@ -1464,14 +1531,14 @@ table.lb td.empty { text-align: center; color: var(--subtle); padding: 22px; }
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 4px;
+  gap: 3px;
 }
 /* 0ms instant highlight on weapon slots (100+/day keyboard action!) */
 .slot {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 26px;
+  height: 24px;
   padding: 0 10px;
   border-radius: 6px;
   background: rgba(10, 14, 22, 0.52);

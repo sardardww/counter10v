@@ -254,6 +254,28 @@
     <svg id="scopeSvg" viewBox="-100 -100 200 200" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
     <div id="scopeMeta" class="scope-meta"></div>
   </div>
+  <div id="droneHud" class="drone-hud hidden" aria-hidden="true">
+    <div class="dh-scan"></div>
+    <div class="dh-corner tl"></div><div class="dh-corner tr"></div>
+    <div class="dh-corner bl"></div><div class="dh-corner br"></div>
+    <div class="dh-top">
+      <span class="dh-rec"><i></i>REC &bull; FPV-STRIKE</span>
+      <span id="droneArmVal" class="dh-pill">ARMING</span>
+      <span id="droneSpdVal" class="dh-pill">19 m/s</span>
+      <span id="droneHpVal" class="dh-pill hp">HP 45</span>
+    </div>
+    <div class="dh-fuel"><div id="droneFuelFill" class="dh-fuel-fill"></div></div>
+    <div class="dh-center">
+      <div class="dh-tick l"></div><div class="dh-tick r"></div>
+      <div class="dh-dot"></div>
+    </div>
+    <div id="droneWarn" class="dh-warn hidden">&#9888; OPERATOR TAKING FIRE &mdash; PRESS [E] TO EXIT</div>
+    <div id="droneLocks" class="dh-locks">
+      <i class="dlock hidden"></i><i class="dlock hidden"></i><i class="dlock hidden"></i><i class="dlock hidden"></i>
+    </div>
+    <div class="dh-foot">[MOUSE] Steer &bull; [W / RMB / SHIFT] Boost &bull; [S] Brake &bull; [LMB / SPACE] Detonate &bull; [E] Exit Link</div>
+  </div>
+  <div id="droneStatic" class="drone-static hidden" aria-hidden="true"></div>
   <div id="hurt"></div>
   <div id="hurtDirWrap"><div id="hurtDir"></div></div>
   <div id="prot" class="hidden">SPAWN PROTECTION</div>

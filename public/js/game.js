@@ -148,6 +148,15 @@ const projAssets = {
   grenMat: new THREE.MeshLambertMaterial({ color: 0x3d4a2a }),
   grenCapMat: new THREE.MeshLambertMaterial({ color: 0x26292e }),
   grenLedMat: new THREE.SpriteMaterial({ map: tex.sun, color: 0xff2a1f, transparent: true, opacity: 0.95, depthWrite: false, blending: THREE.AdditiveBlending }),
+  droneBodyGeo: new THREE.BoxGeometry(0.26, 0.12, 0.44),
+  droneArmGeo: new THREE.BoxGeometry(0.72, 0.025, 0.06),
+  droneRotorGeo: new THREE.CylinderGeometry(0.13, 0.13, 0.012, 8),
+  droneSeekerGeo: new THREE.SphereGeometry(0.07, 8, 6),
+  droneBodyMat: new THREE.MeshLambertMaterial({ color: 0x334155 }),
+  droneArmMat: new THREE.MeshLambertMaterial({ color: 0x0f172a }),
+  droneRotorMat: new THREE.MeshBasicMaterial({ color: 0x94a3b8, transparent: true, opacity: 0.55 }),
+  droneSeekerMat: new THREE.MeshBasicMaterial({ color: 0x38bdf8 }),
+  droneBeaconMat: new THREE.SpriteMaterial({ map: tex.sun, color: 0xff3b30, transparent: true, opacity: 0.95, depthWrite: false, blending: THREE.AdditiveBlending }),
 };
 projAssets.rocketBodyGeo.rotateX(Math.PI / 2);
 projAssets.rocketTipGeo.rotateX(-Math.PI / 2);
@@ -170,6 +179,33 @@ function makeProjMesh(k) {
     spin.add(b, t, f1, f2, jet);
     g.add(spin);
     g.userData.spin = spin;
+    g.userData.jet = jet;
+    return g;
+  }
+  if (k === "drone") {
+    const g = new THREE.Group();
+    const body = new THREE.Mesh(projAssets.droneBodyGeo, projAssets.droneBodyMat);
+    const seeker = new THREE.Mesh(projAssets.droneSeekerGeo, projAssets.droneSeekerMat);
+    seeker.position.set(0, 0, -0.23);
+    const arm1 = new THREE.Mesh(projAssets.droneArmGeo, projAssets.droneArmMat);
+    arm1.rotation.y = Math.PI / 4;
+    const arm2 = new THREE.Mesh(projAssets.droneArmGeo, projAssets.droneArmMat);
+    arm2.rotation.y = -Math.PI / 4;
+    const rotors = [];
+    for (const [rx, rz] of [[-0.26, -0.26], [0.26, -0.26], [-0.26, 0.26], [0.26, 0.26]]) {
+      const r = new THREE.Mesh(projAssets.droneRotorGeo, projAssets.droneRotorMat);
+      r.position.set(rx, 0.055, rz);
+      g.add(r);
+      rotors.push(r);
+    }
+    const beacon = new THREE.Sprite(projAssets.droneBeaconMat.clone());
+    beacon.scale.setScalar(0.6);
+    beacon.position.set(0, 0.16, 0);
+    const jet = new THREE.Mesh(projAssets.rocketJetGeo, projAssets.rocketJetMat);
+    jet.position.set(0, 0, 0.34);
+    g.add(body, seeker, arm1, arm2, beacon, jet);
+    g.userData.rotors = rotors;
+    g.userData.beacon = beacon;
     g.userData.jet = jet;
     return g;
   }
@@ -230,16 +266,100 @@ function updateGrenadeArc() {
   grenLandRing.visible = true;
 }
 
+let selfModel = null;
+let droneLatch = false;
+let rightMouseDown = false;
+let staticTimer = 0;
+
+function ensureSelfModel() {
+  const skinIdx = isTeamMode(S.mode) ? (S.team === "CT" ? 1 : 0) : selSkin;
+  const team = isTeamMode(S.mode) ? S.team : "";
+  if (selfModel && selfModel.team === team && selfModel.skinIdx === skinIdx) return selfModel;
+  if (selfModel) { scene.remove(selfModel.root); selfModel.dispose(); }
+  selfModel = createPlayerModel(THREE, skinIdx, S.myName || "YOU", false, team);
+  selfModel.skinIdx = skinIdx;
+  selfModel.tag.visible = false;
+  selfModel.setWeapon("drone");
+  selfModel.root.visible = false;
+  scene.add(selfModel.root);
+  return selfModel;
+}
+
+function endDroneControl(showStatic) {
+  if (S.drone) {
+    const e = projs.get(S.drone.id);
+    if (e) e.mesh.visible = !e.dead;
+    S.drone = null;
+  }
+  droneLatch = false;
+  if (selfModel) selfModel.root.visible = false;
+  $("droneHud").classList.add("hidden");
+  if (showStatic) {
+    audio.droneStatic();
+    $("droneStatic").classList.remove("hidden");
+    clearTimeout(staticTimer);
+    staticTimer = setTimeout(() => $("droneStatic").classList.add("hidden"), 180);
+  }
+  if (P.alive) {
+    viewModel.setVisible(true);
+    camera.fov = settings.fov;
+    camera.updateProjectionMatrix();
+  }
+}
+
 function clearProjectiles() {
+  endDroneControl(false);
   for (const e of projs.values()) scene.remove(e.mesh);
   projs.clear();
   grenArcLine.visible = false;
   grenLandRing.visible = false;
+  audio.updateDroneHum(false);
 }
 function updateProjectiles(dt) {
+  const bounds = S.mode === "1v1" ? { x: 17.4, z: 11.4 } : { x: 68.4, z: 68.4 };
+  let humActive = false, humVol = 0, humPan = 0, humPitch = 1;
+  const nowMs = performance.now();
+
+  if (S.drone) {
+    const wBoost = keys.has("KeyW") || keys.has("ShiftLeft") || keys.has("ShiftRight") || rightMouseDown;
+    const sBrake = keys.has("KeyS");
+    S.drone.thr = wBoost ? 1 : sBrake ? -1 : 0;
+    const de = projs.get(S.drone.id);
+    if (!de || de.dead) {
+      endDroneControl(false);
+    } else {
+      de.tYaw = S.drone.yaw;
+      de.tPitch = S.drone.pitch;
+      de.thr = S.drone.thr;
+      de.steered = true;
+      S.drone.turnVel *= Math.max(0, 1 - dt * 10);
+      const wantRoll = clamp(-S.drone.turnVel * 0.14, -0.32, 0.32);
+      S.drone.roll = lerp(S.drone.roll, wantRoll, Math.min(1, dt * 12));
+      if (nowMs - S.drone.lastSteerAt >= 40 && socket && socket.connected) {
+        S.drone.lastSteerAt = nowMs;
+        socket.volatile.emit("drone:steer", {
+          id: S.drone.id,
+          yaw: Math.round(S.drone.yaw * 100) / 100,
+          pitch: Math.round(S.drone.pitch * 100) / 100,
+          thr: S.drone.thr,
+        });
+      }
+      if (selfModel) {
+        selfModel.root.visible = true;
+        selfModel.root.position.set(P.x, P.y, P.z);
+        selfModel.root.rotation.y = P.yaw;
+        selfModel.update(dt, { speed: 0, crouch: P.crouchT > 0.5, alive: P.alive, pitch: P.pitch, prot: P.prot, hasBomb: S.hasBomb });
+      }
+      humActive = true; humVol = 0.62; humPan = 0;
+      humPitch = S.drone.thr > 0 ? 1.38 : S.drone.thr < 0 ? 0.8 : 1.05;
+    }
+  }
+
   for (const [id, e] of projs) {
     e.t += dt;
-    if (e.t > 6) {
+    const maxLife = e.k === "drone" ? 12 : 6;
+    if (e.t > maxLife) {
+      if (S.drone && S.drone.id === id) endDroneControl(false);
       scene.remove(e.mesh);
       projs.delete(id);
       continue;
@@ -250,7 +370,7 @@ function updateProjectiles(dt) {
       const vol = clamp((imp / 14) * sp.vol, 0, 0.85);
       if (vol > 0.03) audio.grenadeBounce(vol, sp.pan, kind);
       fx.spawn(tex.puff, bx, by, bz, (Math.random() - 0.5) * 1.2, 0.7, (Math.random() - 0.5) * 1.2, 0.14, 0.42, 0.3, kind === "sand" ? 0xe0c088 : 0xc8bca8, -0.3, 0.45);
-    });
+    }, bounds);
     if (hit) {
       e.dead = true;
       e.mesh.visible = false;
@@ -269,6 +389,37 @@ function updateProjectiles(dt) {
         fx.spawn(tex.puff, bx, by, bz, (Math.random() - 0.5) * 0.9, 0.4, (Math.random() - 0.5) * 0.9, 0.32, 1.35, 0.85, 0xc8c4bc, -0.4, 0.78);
         fx.spawn(tex.flash, bx, by, bz, 0, 0, 0, 0.5, 0.12, 0.07, 0xffaa33, 0, 1);
       }
+    } else if (e.k === "drone") {
+      const isMine = S.drone && S.drone.id === id;
+      e.mesh.visible = !isMine;
+      e.mesh.rotation.order = "YXZ";
+      e.mesh.rotation.set(e.pitch || 0, e.yaw || 0, 0);
+      if (e.mesh.userData.rotors) {
+        const rs = (e.thr > 0 ? 45 : 28) * dt;
+        for (const r of e.mesh.userData.rotors) r.rotation.y += rs;
+      }
+      if (e.mesh.userData.beacon) {
+        e.mesh.userData.beacon.visible = Math.sin(e.t * 16) > 0;
+      }
+      if (e.mesh.userData.jet) {
+        const js = e.thr > 0 ? 1.55 : e.thr < 0 ? 0.5 : 0.9;
+        e.mesh.userData.jet.scale.set(1, 1, js + Math.random() * 0.4);
+      }
+      e.smokeT -= dt;
+      if (!isMine && e.smokeT <= 0) {
+        e.smokeT = 0.04;
+        fx.spawn(tex.puff, e.x, e.y, e.z, (Math.random() - 0.5) * 0.5, 0.25, (Math.random() - 0.5) * 0.5, 0.16, 0.58, 0.45, 0xd8dee9, -0.2, 0.42);
+      }
+      if (!S.drone) {
+        const dist = Math.hypot(e.x - camera.position.x, e.y - camera.position.y, e.z - camera.position.z);
+        if (dist < 48) {
+          const sp = spatialFor(e.x, e.y, e.z, 18);
+          if (sp.vol > humVol) {
+            humActive = true; humVol = sp.vol; humPan = sp.pan;
+            humPitch = e.thr > 0 ? 1.32 : e.thr < 0 ? 0.85 : 1.0;
+          }
+        }
+      }
     } else {
       const hsp = Math.hypot(e.vx, e.vz);
       if (hsp > 0.15) {
@@ -284,6 +435,7 @@ function updateProjectiles(dt) {
       }
     }
   }
+  audio.updateDroneHum(humActive && S.playing, humVol, humPan, humPitch);
 }
 
 function setActiveMap(mode) {
@@ -361,6 +513,7 @@ const S = {
   chatOpen: false, chatTeamOnly: false, ping: 0, lastSnapFlags: 0,
   sbShown: false, lastPopT: 0, lobbyInfo: { humans: 0, bots: 0, top: [], modes: null },
   bots: { count: 0, max: 20 },
+  drone: null,
 };
 const P = {
   x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, yaw: 0, pitch: 0, onGround: true, h: 1.8, crouchT: 0, alive: false, hp: 100, armor: 100,
@@ -1030,8 +1183,33 @@ function connect(name) {
     const mesh = makeProjMesh(d.k);
     mesh.position.set(d.x, d.y, d.z);
     if (d.k === "rpg") mesh.lookAt(d.x + d.vx, d.y + d.vy, d.z + d.vz);
+    if (d.k === "drone") {
+      mesh.rotation.order = "YXZ";
+      mesh.rotation.set(d.pitch || 0, d.yaw || 0, 0);
+    }
     scene.add(mesh);
-    projs.set(d.id, { k: d.k, x: d.x, y: d.y, z: d.z, vx: d.vx, vy: d.vy, vz: d.vz, mesh, dead: false, t: 0, smokeT: 0 });
+    const entry = {
+      k: d.k, a: d.a, x: d.x, y: d.y, z: d.z, vx: d.vx, vy: d.vy, vz: d.vz,
+      yaw: d.yaw || 0, pitch: d.pitch || 0, tYaw: d.yaw || 0, tPitch: d.pitch || 0,
+      thr: 0, spd: PROJ[d.k].speed, steered: true, hp: d.hp || PROJ[d.k].hp || 0,
+      mesh, dead: false, t: 0, smokeT: 0,
+    };
+    projs.set(d.id, entry);
+    if (d.k === "drone" && d.a === S.myId && P.alive) {
+      P.vx = P.vz = 0;
+      P.zoom = 0;
+      droneLatch = mouseDown;
+      S.drone = {
+        id: d.id, yaw: entry.yaw, pitch: entry.pitch, thr: 0,
+        roll: 0, turnVel: 0, bornAt: performance.now(),
+        hp: entry.hp, maxHp: PROJ.drone.hp, lastSteerAt: 0, warnUntil: 0,
+      };
+      ensureSelfModel();
+      viewModel.setVisible(false);
+      entry.mesh.visible = false;
+      $("scope").classList.add("hidden");
+      $("droneHud").classList.remove("hidden");
+    }
     if (d.a !== S.myId) {
       const sp = spatialFor(d.x, d.y, d.z, 18);
       audio.gun(d.k, sp.vol, sp.pan);
@@ -1039,6 +1217,37 @@ function connect(name) {
       if (r) r.lastShotAt = performance.now();
     }
   });
+  socket.on("drone:sync", (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      const [id, x, y, z, yaw, pitch, thr, hp, steered] = item;
+      const e = projs.get(id);
+      if (!e || e.dead) continue;
+      e.hp = hp;
+      e.steered = !!steered;
+      if (S.drone && S.drone.id === id) {
+        S.drone.hp = hp;
+        const drift = Math.hypot(x - e.x, y - e.y, z - e.z);
+        if (drift > 1.8) {
+          e.x = lerp(e.x, x, 0.25);
+          e.y = lerp(e.y, y, 0.25);
+          e.z = lerp(e.z, z, 0.25);
+        }
+      } else {
+        e.x = lerp(e.x, x, 0.55);
+        e.y = lerp(e.y, y, 0.55);
+        e.z = lerp(e.z, z, 0.55);
+        e.tYaw = yaw; e.tPitch = pitch; e.thr = thr;
+      }
+    }
+  });
+  socket.on("drone:link", (d) => {
+    if (!d) return;
+    const e = projs.get(d.id);
+    if (e) e.steered = !!d.steered;
+    if (S.drone && S.drone.id === d.id && !d.steered) endDroneControl(false);
+  });
+  socket.on("proj:clear", clearProjectiles);
   socket.on("proj:sync", (d) => {
     if (!d) return;
     const e = projs.get(d.id);
@@ -1048,11 +1257,15 @@ function connect(name) {
   });
   socket.on("boom", (d) => {
     if (!d) return;
+    const wasMyDrone = !!(S.drone && S.drone.id === d.id);
+    if (wasMyDrone) endDroneControl(true);
+    else if (d.shotDown && d.a === S.myId) showPopup("DRONE SHOT DOWN", "red");
     const e = projs.get(d.id);
     if (e) { scene.remove(e.mesh); projs.delete(d.id); }
     const nx = d.nx || 0, ny = d.ny ?? 1, nz = d.nz || 0;
-    fx.explosion(d.x, d.y, d.z, d.k === "rpg" ? 0.56 : 0.48);
-    fx.blastMark([d.x, d.y, d.z], [nx, ny, nz], d.k === "rpg" ? 2.4 : 1.9);
+    const blastScale = d.shotDown ? 0.34 : d.k === "rpg" ? 0.56 : d.k === "drone" ? 0.58 : 0.48;
+    fx.explosion(d.x, d.y, d.z, blastScale);
+    if (!d.shotDown) fx.blastMark([d.x, d.y, d.z], [nx, ny, nz], d.k === "rpg" || d.k === "drone" ? 2.4 : 1.9);
     const sp = spatialFor(d.x, d.y, d.z, 40);
     audio.bombExplode(Math.max(0.25, sp.vol * 0.8), sp.pan);
     const dd = Math.hypot(d.x - camera.position.x, d.z - camera.position.z);
@@ -1567,6 +1780,7 @@ $("tmPickT").addEventListener("click", () => switchTeamTo("T"));
 $("btnTmClose").addEventListener("click", () => { audio.uiClick(); closeTeamModal(true); });
 
 function applySpawn(d) {
+  endDroneControl(false);
   P.x = d.x; P.y = d.y; P.z = d.z; P.vx = P.vy = P.vz = 0; P.yaw = d.yaw; P.pitch = 0;
   P.onGround = true; P.alive = true; P.hp = d.hp ?? 100; P.armor = d.armor ?? 100; P.crouchT = 0; P.h = 1.8;
   if (d.ammo) for (const k of Object.keys(d.ammo)) P.ammo[k] = { ...d.ammo[k] };
@@ -1746,6 +1960,13 @@ function onShot(m) {
   }
   if (m.k === "player") fx.hitBurst(e, m.h && m.h.hs);
   else if (m.k !== "none") fx.impact(m.k === "wood" ? "wood" : m.k === "sand" ? "sand" : "stone", e, m.n);
+  if (m.dh) {
+    if (mine) {
+      showHitmarker(m.dh.hp <= 0 ? "kill" : "body");
+      audio.hit(m.dh.hp <= 0);
+      if (m.dh.hp <= 0) showPopup("DRONE INTERCEPTED +10", "gold");
+    }
+  }
   if (m.h) {
     const killed = m.h.hp <= 0;
     if (mine) { showHitmarker(killed ? "kill" : m.h.hs ? "head" : "body"); audio.hit(m.h.hs); }
@@ -1794,6 +2015,7 @@ function onKill(m) {
 }
 
 function onDead(m) {
+  endDroneControl(false);
   P.alive = false; P.deadT = 0; P.killer = { x: m.kx, z: m.kz };
   P.zoom = 0; P.reloading = false; keys.clear(); mouseDown = false;
   S.isPlanting = false; S.isDefusing = false;
@@ -1801,7 +2023,7 @@ function onDead(m) {
   audio.death();
   updateHUD();
   const kc = $("killcam");
-  const wn = m.w === "fall" ? "Fall damage" : m.w === "c4" ? "C4 Explosion" : m.w === "rpg" ? "RPG-7" : m.w === "frag" ? "Frag Grenade" : (WEAPONS[m.w] ? WEAPONS[m.w].name : m.w);
+  const wn = m.w === "fall" ? "Fall damage" : m.w === "c4" ? "C4 Explosion" : m.w === "rpg" ? "RPG-7" : m.w === "frag" ? "Frag Grenade" : m.w === "drone" ? "FPV Strike Drone" : (WEAPONS[m.w] ? WEAPONS[m.w].name : m.w);
   $("kcWho").innerHTML = m.k ? `Eliminated by <b>${esc(m.kn)}</b>` : m.w === "c4" ? "Killed by <b>C4 Blast</b>" : "You <b>were eliminated</b>";
   $("kcWith").innerHTML = (WEAPON_ICONS[m.w] || "") + " " + esc(wn) + (m.hs && m.k ? " " + HEADSHOT_ICON : "") + (m.k ? ` &nbsp;•&nbsp; ${m.d} m` : "");
   $("kcDelta").textContent = m.delta ? `${m.delta} ELO` : "";
@@ -1821,6 +2043,7 @@ function onDead(m) {
 
 function onHurt(m) {
   P.hp = m.hp; P.armor = m.armor;
+  if (S.drone) S.drone.warnUntil = performance.now() + 2200;
   const h = $("hurt"); h.style.transition = "none"; h.style.opacity = String(clamp(0.25 + m.dmg / 80, 0.3, 0.85));
   void h.offsetWidth; h.style.transition = "opacity .6s ease-out"; h.style.opacity = "0";
   const dx = m.fx - P.x, dz = m.fz - P.z;
@@ -2065,6 +2288,11 @@ const SCOPE_SVGS = {
     '<line x1="-6" y1="0" x2="6" y2="0" stroke="#4ade80" stroke-width="0.9"/>' +
     '<line x1="0" y1="-6" x2="0" y2="6" stroke="#4ade80" stroke-width="0.9"/>' +
     '<circle cx="0" cy="0" r="1.2" fill="#86efac"/>',
+  drone:
+    '<path d="M-38 -24 V-38 H-24 M24 -38 H38 V-24 M-38 24 V38 H-24 M24 38 H38 V24" fill="none" stroke="#38bdf8" stroke-width="1.6"/>' +
+    '<line x1="-18" y1="0" x2="-6" y2="0" stroke="#38bdf8" stroke-width="1.2"/>' +
+    '<line x1="6" y1="0" x2="18" y2="0" stroke="#38bdf8" stroke-width="1.2"/>' +
+    '<circle cx="0" cy="0" r="2.2" fill="#38bdf8"/>',
 };
 let lastScopeKey = "";
 function syncScopeOverlay() {
@@ -2224,7 +2452,7 @@ window.addEventListener("keydown", (e) => {
     if (e.code === "KeyB") { e.preventDefault(); audio.uiClick(); closeBuyModal(true); return; }
     if (e.code.startsWith("Digit")) {
       const n = parseInt(e.code.slice(5), 10);
-      if (n >= 1 && n <= 9) {
+      if (n >= 0 && n <= 9) {
         const id = WEAPON_ORDER.find((wid) => wid !== "c4" && WEAPONS[wid].slot === n);
         if (id) {
           e.preventDefault();
@@ -2246,6 +2474,22 @@ window.addEventListener("keydown", (e) => {
   if (e.code === "KeyK") { e.preventDefault(); voice.cycleOpenMic(); return; }
   if (e.code === "KeyN") { e.preventDefault(); voice.toggleDeafen(); return; }
 
+  // FPV Strike Drone pilot controls take priority over weapon/buy inputs
+  if (S.drone) {
+    keys.add(e.code);
+    if (e.code === "Space") {
+      e.preventDefault();
+      if (performance.now() - S.drone.bornAt >= (PROJ.drone.armMs || 350) && socket) {
+        socket.emit("drone:cmd", { id: S.drone.id, act: "detonate" });
+      }
+    } else if (e.code === "KeyE" || e.code === "KeyQ") {
+      e.preventDefault();
+      if (socket) socket.emit("drone:cmd", { id: S.drone.id, act: "exit" });
+      endDroneControl(false);
+    }
+    return;
+  }
+
   if (e.code === "KeyB") { e.preventDefault(); audio.uiClick(); openBuyModal(); return; }
   if (e.code === "KeyM" && isTeamMode(S.mode)) { e.preventDefault(); openTeamModal(); return; }
 
@@ -2266,6 +2510,7 @@ window.addEventListener("keydown", (e) => {
     const id = weaponForSlot(n);
     if (id && P.alive) setWeapon(id);
   }
+  if (e.code === "KeyX" && P.alive) setWeapon("drone");
   if (e.code === "KeyR" && P.alive) startReload();
   if (e.code === "KeyQ" && P.alive) setWeapon(P.prevWep);
   if (e.code === "KeyG" && P.alive && S.mode === "bomb" && S.hasBomb) {
@@ -2280,12 +2525,19 @@ window.addEventListener("keyup", (e) => {
   if (e.code === "Tab") { S.sbShown = false; $("scoreboard").classList.add("hidden"); }
 });
 window.addEventListener("blur", () => {
-  keys.clear(); mouseDown = false;
+  keys.clear(); mouseDown = false; rightMouseDown = false; droneLatch = false;
   voice.stopPTT();
   S.sbShown = false; $("scoreboard").classList.add("hidden");
 });
 document.addEventListener("mousemove", (e) => {
   if (document.pointerLockElement !== canvas || S.paused) return;
+  if (S.drone) {
+    const k = 0.0022 * settings.sens * 0.92;
+    S.drone.yaw -= e.movementX * k;
+    S.drone.pitch = clamp(S.drone.pitch - e.movementY * k, -1.42, 1.42);
+    S.drone.turnVel = clamp(S.drone.turnVel + e.movementX * 0.04, -2.5, 2.5);
+    return;
+  }
   const zoomF = 1 / curZoomFactor();
   const k = 0.0022 * settings.sens * zoomF;
   P.yaw -= e.movementX * k;
@@ -2298,13 +2550,25 @@ canvas.addEventListener("mousedown", (e) => {
     cycleSpectator(e.button === 2 ? -1 : 1);
     return;
   }
+  if (S.drone) {
+    if (e.button === 2) { rightMouseDown = true; }
+    else if (e.button === 0 && !droneLatch && performance.now() - S.drone.bornAt >= (PROJ.drone.armMs || 350) && socket) {
+      socket.emit("drone:cmd", { id: S.drone.id, act: "detonate" });
+      latch = true;
+    }
+    return;
+  }
   if (e.button === 0) { mouseDown = true; }
   else if (e.button === 2) {
+    rightMouseDown = true;
     if (P.wep === "knife" && P.alive) { const now = performance.now() / 1000; if (now >= P.nextFire && !S.paused) doMelee("stab", now); }
     else cycleZoom();
   }
 });
-window.addEventListener("mouseup", (e) => { if (e.button === 0) { mouseDown = false; latch = false; } });
+window.addEventListener("mouseup", (e) => {
+  if (e.button === 0) { mouseDown = false; latch = false; droneLatch = false; }
+  if (e.button === 2) { rightMouseDown = false; }
+});
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 canvas.addEventListener("click", () => { if (S.playing && !S.paused && document.pointerLockElement !== canvas) requestLock(); });
 document.addEventListener("contextmenu", (e) => { if (S.playing) e.preventDefault(); });
@@ -2329,6 +2593,11 @@ function updateLocal(dt) {
       P.pitch = lerp(P.pitch, 0.1, Math.min(1, dt * 3));
     }
     P.rec.p *= 0.9; P.rec.y *= 0.9;
+    return;
+  }
+
+  if (S.drone) {
+    P.vx = 0; P.vz = 0; P.speedH = 0;
     return;
   }
 
@@ -2468,6 +2737,61 @@ function updateCamera(dt) {
   }
 
   $("specHud").classList.add("hidden");
+  if (S.drone) {
+    const de = projs.get(S.drone.id);
+    if (de && !de.dead) {
+      $("scope").classList.add("hidden");
+      $("droneHud").classList.remove("hidden");
+      camera.position.set(de.x + shX, de.y + shY, de.z);
+      camera.rotation.set(S.drone.pitch, S.drone.yaw, S.drone.roll);
+      const targetFov = S.drone.thr > 0 ? 103 : S.drone.thr < 0 ? 86 : 92;
+      if (Math.abs(camera.fov - targetFov) > 0.1) {
+        camera.fov = lerp(camera.fov, targetFov, Math.min(1, dt * 8));
+        camera.updateProjectionMatrix();
+      }
+      const nowMs = performance.now();
+      const elapsed = nowMs - S.drone.bornAt;
+      const armed = elapsed >= (PROJ.drone.armMs || 350);
+      const armEl = $("droneArmVal");
+      if (armEl) {
+        setText("droneArmVal", armed ? "ARMED" : "ARMING");
+        armEl.classList.toggle("armed", armed);
+      }
+      const spd = Math.hypot(de.vx, de.vy, de.vz);
+      setText("droneSpdVal", `${Math.round(spd)} m/s`);
+      setText("droneHpVal", `HP ${Math.max(0, Math.round(S.drone.hp))}`);
+      const fuel = clamp(1 - elapsed / (PROJ.drone.fuse * 1000), 0, 1);
+      const fuelEl = $("droneFuelFill");
+      if (fuelEl) fuelEl.style.transform = `scaleX(${fuel.toFixed(3)})`;
+      $("droneWarn").classList.toggle("hidden", nowMs > S.drone.warnUntil);
+
+      // Project up to 4 closest visible enemies into diamond lock brackets
+      const lockEls = $("droneLocks").children;
+      camera.updateMatrixWorld();
+      const cands = [];
+      for (const r of remotes.values()) {
+        if (!r.alive || (isTeamMode(S.mode) && S.team && r.team === S.team)) continue;
+        tmpV.set(r.pos.x, r.pos.y + 1.0, r.pos.z);
+        const dist = tmpV.distanceTo(camera.position);
+        if (dist > 75) continue;
+        tmpV.project(camera);
+        if (tmpV.z >= -1 && tmpV.z <= 1 && Math.abs(tmpV.x) <= 0.96 && Math.abs(tmpV.y) <= 0.96) {
+          cands.push({ sx: (tmpV.x * 0.5 + 0.5) * window.innerWidth, sy: (-tmpV.y * 0.5 + 0.5) * window.innerHeight, dist });
+        }
+      }
+      cands.sort((a, b) => a.dist - b.dist);
+      for (let i = 0; i < lockEls.length; i++) {
+        const el = lockEls[i];
+        const c = cands[i];
+        if (!c) { el.classList.add("hidden"); continue; }
+        el.classList.remove("hidden");
+        el.style.left = c.sx.toFixed(1) + "px";
+        el.style.top = c.sy.toFixed(1) + "px";
+      }
+      return;
+    }
+  }
+  $("droneHud").classList.add("hidden");
   const eye = P.alive ? lerp(MAP.EYE_STAND, MAP.EYE_CROUCH, P.crouchT) : 0.45 + (1 - P.camY / 1.25) * 1.2;
   let bob = 0;
   if (P.alive && P.onGround && P.speedH > 1.5) { P.bobT += dt * P.speedH * 1.35; bob = Math.sin(P.bobT) * 0.018 * Math.min(1, P.speedH / 7); }
@@ -2485,7 +2809,8 @@ function updateCamera(dt) {
 
 function sendState(now) {
   if (!socket || !socket.connected || !P.alive || !S.joined) return;
-  if (now - lastStateSend < 33) return;
+  const minGap = S.drone ? 250 : 33;
+  if (now - lastStateSend < minGap) return;
   lastStateSend = now;
   socket.volatile.emit("state", { x: P.x, y: P.y, z: P.z, yaw: P.yaw, pitch: P.pitch, c: P.crouchT > 0.5 });
 }
@@ -2535,9 +2860,10 @@ function drawRadar() {
   const is1v1 = MAP === AIM_MAP;
   const rppu = is1v1 ? 5 : RPPU;
   const scale = is1v1 ? 4.2 : 1.78;
-  const refX = P.alive ? P.x : camera.position.x;
-  const refZ = P.alive ? P.z : camera.position.z;
-  const refYaw = P.yaw;
+  const deRef = S.drone ? projs.get(S.drone.id) : null;
+  const refX = (deRef && !deRef.dead) ? deRef.x : (P.alive ? P.x : camera.position.x);
+  const refZ = (deRef && !deRef.dead) ? deRef.z : (P.alive ? P.z : camera.position.z);
+  const refYaw = (deRef && !deRef.dead) ? S.drone.yaw : P.yaw;
 
   rctx.clearRect(0, 0, W, H);
   rctx.save();
@@ -2596,6 +2922,28 @@ function drawRadar() {
   g.addColorStop(0, "rgba(255,255,255,0.38)"); g.addColorStop(1, "rgba(255,255,255,0)");
   rctx.fillStyle = g;
   rctx.beginPath(); rctx.moveTo(cx0, cy0); rctx.arc(cx0, cy0, 46, -Math.PI / 2 - 0.62, -Math.PI / 2 + 0.62); rctx.closePath(); rctx.fill();
+  if (S.drone && P.alive) {
+    const op = toRadar(P.x, P.z);
+    if (!op.out) {
+      rctx.fillStyle = S.team === "CT" ? "#28abff" : "#38bdf8";
+      rctx.strokeStyle = "#000"; rctx.lineWidth = 1.5;
+      rctx.beginPath(); rctx.arc(op.sx, op.sy, 4.5, 0, 6.2832); rctx.fill(); rctx.stroke();
+    }
+  }
+  for (const pr of projs.values()) {
+    if (pr.k !== "drone" || pr.dead) continue;
+    if (S.drone && pr.a === S.myId) continue;
+    const pt = toRadar(pr.x, pr.z);
+    if (pt.out) continue;
+    const pulse = 5 + 2 * Math.abs(Math.sin(now * 0.012));
+    rctx.fillStyle = "#fb923c"; rctx.strokeStyle = "#000"; rctx.lineWidth = 1.5;
+    rctx.beginPath();
+    rctx.moveTo(pt.sx, pt.sy - pulse);
+    rctx.lineTo(pt.sx + pulse * 0.85, pt.sy + pulse * 0.7);
+    rctx.lineTo(pt.sx - pulse * 0.85, pt.sy + pulse * 0.7);
+    rctx.closePath();
+    rctx.fill(); rctx.stroke();
+  }
   if (P.alive) {
     rctx.fillStyle = S.hasBomb ? "#f43f5e" : "#fff"; rctx.strokeStyle = "#000"; rctx.lineWidth = 1.5;
     rctx.beginPath(); rctx.moveTo(cx0, cy0 - 6); rctx.lineTo(cx0 + 4.5, cy0 + 5); rctx.lineTo(cx0 - 4.5, cy0 + 5); rctx.closePath(); rctx.fill(); rctx.stroke();
@@ -2605,7 +2953,7 @@ function drawRadar() {
 const chEl = { t: $("chT"), b: $("chB"), l: $("chL"), r: $("chR") };
 let lastChGap = -1;
 function updateCrosshair() {
-  const scoped = isScoped();
+  const scoped = isScoped() || !!S.drone;
   $("crosshair").style.display = scoped || !P.alive ? "none" : "block";
   const target = P.alive ? curSpread() + P.spreadViz * 0.5 : 0;
   P.csp = lerp(P.csp || 0, target, 0.3);
@@ -2691,7 +3039,7 @@ function frame(nowMs) {
     const scoped = isScoped();
     viewModel.update(dt, {
       speed: P.alive ? P.speedH : 0, onGround: P.onGround, airborne: !P.onGround, crouch: P.crouchT > 0.5,
-      lookDX: mdx, lookDY: mdy, hidden: !P.alive,
+      lookDX: mdx, lookDY: mdy, hidden: !P.alive || !!S.drone,
       ads: scoped, adsPos: curW ? curW.adsPos : null, hideScoped: !!(curW && curW.hideVM),
       mag: P.ammo[P.wep] ? P.ammo[P.wep].mag : 1,
     });
@@ -2745,7 +3093,7 @@ function frame(nowMs) {
 
   renderer.clear();
   renderer.render(scene, camera);
-  if (S.playing && S.joined && P.alive) {
+  if (S.playing && S.joined && P.alive && !S.drone) {
     renderer.clearDepth();
     renderer.render(viewScene, viewCam);
   }
