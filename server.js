@@ -59,6 +59,7 @@ const BOT_NAMES = [
   "Cipher", "Vector", "Anubis", "Sphinx",
 ];
 const WEAPON_ORDER = ["ak47", "m4a1", "awp", "deagle", "knife", "c4", "xm1014", "rpg", "frag", "drone"];
+const SELECTABLE_WEAPONS = WEAPON_ORDER.filter((id) => id !== "c4");
 
 let MAPLIB = null;
 let MAP1V1 = null;
@@ -233,6 +234,8 @@ function makeRoom(mode) {
     lastRoster: 0,
     projectiles: [],
     nextProjId: 1,
+    allowedWeapons: null, // null = all weapons; otherwise non-empty array from SELECTABLE_WEAPONS
+    infAmmo: false,       // true = unlimited reserve ammo (auto-enabled when weapons are restricted)
   };
 }
 const rooms = {
@@ -514,9 +517,77 @@ function freshAmmo() {
   return a;
 }
 
+function isWeaponAllowed(room, id) {
+  if (id === "c4") return true;
+  if (!room || !room.allowedWeapons) return true;
+  return room.allowedWeapons.includes(id);
+}
+
+function defaultWeaponFor(room, team) {
+  const pref = team === "CT" ? "m4a1" : "ak47";
+  if (!room || !room.allowedWeapons) return pref;
+  if (room.allowedWeapons.includes(pref)) return pref;
+  return room.allowedWeapons[0] || pref;
+}
+
+function roomWeaponsPayload(room) {
+  return {
+    mode: room.mode,
+    allowed: room.allowedWeapons ? [...room.allowedWeapons] : null,
+    infAmmo: !!room.infAmmo,
+  };
+}
+
+function setRoomWeapons(room, allowed, infAmmo, actorName = "") {
+  if (!room) return { mode: "", allowed: null, infAmmo: false };
+  if (allowed === null) {
+    room.allowedWeapons = null;
+  } else if (Array.isArray(allowed)) {
+    const clean = SELECTABLE_WEAPONS.filter((id) => allowed.includes(id));
+    if (clean.length >= SELECTABLE_WEAPONS.length) {
+      room.allowedWeapons = null;
+    } else if (clean.length > 0) {
+      room.allowedWeapons = clean;
+    }
+  }
+  if (typeof infAmmo === "boolean") {
+    room.infAmmo = infAmmo;
+  } else if (room.allowedWeapons !== null) {
+    room.infAmmo = true;
+  }
+
+  for (const q of room.players.values()) {
+    if (q.wep !== "c4" && !isWeaponAllowed(room, q.wep)) {
+      releasePlayerDrone(q);
+      q.wep = q.bot ? botPickWeapon(q, 20) : defaultWeaponFor(room, q.team);
+      q.reloadEnd = 0;
+      if (q.sock) q.sock.emit("forceWep", { w: q.wep });
+    }
+    if (room.infAmmo) {
+      for (const id of SELECTABLE_WEAPONS) {
+        if (q.ammo[id]) q.ammo[id].res = Math.max(q.ammo[id].res, W[id].reserve);
+      }
+    }
+    if (q.sock && q.ammo[q.wep]) {
+      q.sock.emit("ammo", { w: q.wep, mag: q.ammo[q.wep].mag, res: q.ammo[q.wep].res });
+    }
+  }
+
+  const payload = roomWeaponsPayload(room);
+  if (io) {
+    io.to(room.key).emit("weapons:sync", payload);
+    if (actorName) {
+      const names = payload.allowed ? payload.allowed.map((id) => W[id] ? W[id].name : id).join(", ") : "ALL weapons";
+      const infTxt = payload.infAmmo ? " (∞ ammo)" : "";
+      io.to(room.key).emit("chat", { id: 0, n: "SERVER", m: `${actorName} set weapons: ${names}${infTxt}`, sys: 1 });
+    }
+  }
+  return payload;
+}
+
 function makePlayer(room, { name, skin, bot, sock, team }) {
   const cleanTeam = isTeamMode(room.mode) ? sanitizeTeam(team) : "";
-  const defaultWep = cleanTeam === "CT" ? "m4a1" : "ak47";
+  const defaultWep = defaultWeaponFor(room, cleanTeam);
   const p = {
     id: nextId++, room, mode: room.mode, team: cleanTeam,
     name, skin: clamp(skin | 0, 0, 5), bot: !!bot, sock: sock || null,
@@ -595,7 +666,8 @@ function spawnPlayer(p, slotIndex) {
   p.hist = [];
   p.budget = 3.5; p.lastState = now();
   p.activeDroneId = 0;
-  if (p.wep === "c4" && !p.hasBomb) p.wep = p.team === "CT" ? "m4a1" : "ak47";
+  if (p.wep === "c4" && !p.hasBomb) p.wep = defaultWeaponFor(room, p.team);
+  else if (p.wep !== "c4" && !isWeaponAllowed(room, p.wep)) p.wep = defaultWeaponFor(room, p.team);
   if (p.bot) { p.wep = botPickWeapon(p, 20); initBotAI(p); }
   if (io) io.to(room.key).emit("spawn", { id: p.id, x: round2(p.x), y: round2(p.y), z: round2(p.z), yaw: round2(p.yaw) });
   if (p.sock) {
@@ -1186,7 +1258,7 @@ function tryShoot(p, dir, opt) {
     broadcastBomb(p.room);
   }
   const wdef = W[p.wep];
-  if (!wdef || wdef.melee || wdef.utility) return false;
+  if (!wdef || wdef.melee || wdef.utility || !isWeaponAllowed(p.room, p.wep)) return false;
   if (t < p.nextFire - 40) return false;
   if (p.reloadEnd && p.reloadEnd > t) return false;
   const am = p.ammo[p.wep];
@@ -1218,9 +1290,9 @@ function startReload(p) {
   const t = now();
   if (!p.alive) return;
   const wdef = W[p.wep];
-  if (!wdef || wdef.melee || wdef.utility) return;
+  if (!wdef || wdef.melee || wdef.utility || !isWeaponAllowed(p.room, p.wep)) return;
   const am = p.ammo[p.wep];
-  if (p.reloadEnd > t || am.mag >= wdef.mag || am.res <= 0) return;
+  if (p.reloadEnd > t || am.mag >= wdef.mag || (am.res <= 0 && !p.room.infAmmo)) return;
   p.reloadEnd = t + wdef.reload * 1000; p.reloadWep = p.wep;
   io.to(p.room.key).emit("reloading", { id: p.id, w: p.wep });
 }
@@ -1230,14 +1302,17 @@ function finishReload(p) {
   p.reloadEnd = 0;
   if (!am || p.wep !== p.reloadWep) return;
   const need = wdef.mag - am.mag;
-  const take = p.bot ? need : Math.min(need, am.res);
-  am.mag += take; if (!p.bot) am.res -= take;
+  const unlimited = p.bot || p.room.infAmmo;
+  const take = unlimited ? need : Math.min(need, am.res);
+  am.mag += take;
+  if (!unlimited) am.res -= take;
+  else am.res = Math.max(am.res, wdef.reserve);
   if (p.sock) p.sock.emit("ammo", { w: p.reloadWep, mag: am.mag, res: am.res });
 }
 
 function doMelee(p, kind) {
   const t = now();
-  if (!p.alive || p.wep !== "knife" || !canFightInRoom(p.room)) return;
+  if (!p.alive || p.wep !== "knife" || !canFightInRoom(p.room) || !isWeaponAllowed(p.room, "knife")) return;
   const room = p.room;
   const wd = W.knife;
   const interval = kind === "stab" ? wd.stabInterval : wd.interval;
@@ -1307,12 +1382,19 @@ function botNewGoal(b) {
 
 function botPickWeapon(b, dist) {
   const a = b.ammo, ai = b.ai;
-  const has = (id) => a[id].mag + a[id].res > 0;
-  let want = ai ? ai.pref : "ak47";
-  if (dist > 55 && has("awp") && ai && ai.pref === "awp") want = "awp";
-  if (dist < 3 && Math.random() < 0.12) want = "knife";
-  if (!has(want) && want !== "knife") want = has("deagle") ? "deagle" : "knife";
-  if (want === "awp" && dist < 10 && has("deagle")) want = "deagle";
+  const room = b.room;
+  const has = (id) => a[id] && (a[id].mag + a[id].res > 0 || room.infAmmo);
+  const botCapable = ["ak47", "m4a1", "awp", "deagle", "xm1014", "knife"].filter((id) => isWeaponAllowed(room, id));
+  if (!botCapable.length) {
+    return (room.allowedWeapons && room.allowedWeapons[0]) || "ak47";
+  }
+  let want = ai && botCapable.includes(ai.pref) ? ai.pref : botCapable[0];
+  if (dist > 55 && botCapable.includes("awp") && has("awp") && ai && ai.pref === "awp") want = "awp";
+  if (dist < 3 && botCapable.includes("knife") && Math.random() < 0.12) want = "knife";
+  if (!has(want) && want !== "knife") {
+    want = botCapable.includes("deagle") && has("deagle") ? "deagle" : botCapable[0];
+  }
+  if (want === "awp" && dist < 10 && botCapable.includes("deagle") && has("deagle")) want = "deagle";
   return want;
 }
 
@@ -1868,6 +1950,7 @@ function onConnection(sock) {
         id: p.id, name: p.name, mode, team: p.team, t: now(),
         roster: roster(room),
         bots: { count: room.targetBots, max: room.maxBots },
+        weapons: roomWeaponsPayload(room),
         tdm: mode === "tdm" ? tdmPayload(room) : null,
         duel: mode === "1v1" ? duelPayload(room) : null,
         bomb: mode === "bomb" ? bombPayload(room) : null,
@@ -1889,6 +1972,12 @@ function onConnection(sock) {
     else if (typeof d.count === "number" && isFinite(d.count)) next = Math.trunc(d.count);
     else return;
     const res = setRoomBots(targetRoom, next, p ? p.name : "");
+    if (typeof cb === "function") cb({ ok: true, ...res });
+  });
+
+  sock.on("weapons:set", (d, cb) => {
+    if (!p || !p.room || !d) return;
+    const res = setRoomWeapons(p.room, d.allowed, d.infAmmo, p.name);
     if (typeof cb === "function") cb({ ok: true, ...res });
   });
 
@@ -2090,6 +2179,7 @@ function onConnection(sock) {
   sock.on("switch", (d) => {
     if (!p || !p.alive || !d || !W[d.w] || d.w === p.wep) return;
     if (d.w === "c4" && !p.hasBomb) return;
+    if (!isWeaponAllowed(p.room, d.w)) return;
     releasePlayerDrone(p);
     p.wep = d.w; p.reloadEnd = 0;
     p.nextFire = Math.max(p.nextFire, now() + 250);

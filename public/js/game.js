@@ -513,6 +513,7 @@ const S = {
   chatOpen: false, chatTeamOnly: false, ping: 0, lastSnapFlags: 0,
   sbShown: false, lastPopT: 0, lobbyInfo: { humans: 0, bots: 0, top: [], modes: null },
   bots: { count: 0, max: 20 },
+  weapons: { allowed: null, infAmmo: false },
   drone: null,
 };
 const P = {
@@ -1037,7 +1038,7 @@ $("btnSettingsClose").addEventListener("click", () => { audio.uiClick(); closeSe
 function renderBuyModal() {
   const grid = $("buyGrid");
   if (!grid) return;
-  const list = WEAPON_ORDER.filter((id) => id !== "c4");
+  const list = availWeapons().filter((id) => id !== "c4");
   grid.innerHTML = list.map((id) => {
     const w = WEAPONS[id];
     const dmgPct = Math.min(100, Math.round((w.dmg / 115) * 100));
@@ -1078,6 +1079,67 @@ function closeBuyModal(resume) {
 }
 $("btnBuyClose").addEventListener("click", () => { audio.uiClick(); closeBuyModal(true); });
 $("btnPauseLoadout").addEventListener("click", () => { audio.uiClick(); openBuyModal(); });
+
+// Shared Room Weapon Selector (ESC Tactical Menu)
+const SHORT_WEP_NAMES = {
+  ak47: "AK-47", m4a1: "M4A1", awp: "AWP", deagle: "Deagle",
+  knife: "Knife", xm1014: "XM1014", rpg: "RPG-7", frag: "Frag", drone: "Drone",
+};
+function emitRoomWeapons(allowed, infAmmo) {
+  audio.init();
+  audio.uiClick();
+  if (!socket || !socket.connected) return;
+  const payload = { allowed };
+  if (typeof infAmmo === "boolean") payload.infAmmo = infAmmo;
+  socket.emit("weapons:set", payload, (res) => {
+    if (res && res.ok) {
+      S.weapons = { allowed: res.allowed, infAmmo: !!res.infAmmo };
+      renderPauseWeaponsUI();
+      buildSlots();
+      updateHUD();
+    }
+  });
+}
+function renderPauseWeaponsUI() {
+  const grid = $("pauseWepGrid");
+  const sub = $("pauseWepsSub");
+  const btnAll = $("btnWepAll");
+  const btnInf = $("btnInfAmmo");
+  if (!grid) return;
+  const allowed = S.weapons && S.weapons.allowed;
+  const inf = !!(S.weapons && S.weapons.infAmmo);
+  const selectable = WEAPON_ORDER.filter((id) => id !== "c4");
+  if (btnAll) btnAll.classList.toggle("act", !allowed);
+  if (btnInf) {
+    btnInf.classList.toggle("act", inf);
+    btnInf.textContent = inf ? "∞ AMMO: ON" : "∞ AMMO: OFF";
+  }
+  if (sub) {
+    sub.textContent = allowed
+      ? `${allowed.length} active${inf ? " • ∞ Unlimited bullets" : ""}`
+      : `All weapons${inf ? " • ∞ Unlimited bullets" : " • Click any to solo-lock"}`;
+  }
+  grid.innerHTML = selectable.map((id) => {
+    const on = !allowed || allowed.includes(id);
+    return `<button type="button" class="wc-chip ${on ? "on" : ""}" data-rwep="${id}" title="Toggle ${esc(WEAPONS[id].name)}">${WEAPON_ICONS[id]}<span>${SHORT_WEP_NAMES[id] || id}</span></button>`;
+  }).join("");
+  grid.querySelectorAll(".wc-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.rwep;
+      const cur = S.weapons && S.weapons.allowed;
+      if (!cur) {
+        emitRoomWeapons([id], true);
+      } else if (cur.includes(id)) {
+        if (cur.length > 1) emitRoomWeapons(cur.filter((w) => w !== id));
+      } else {
+        const next = [...cur, id];
+        emitRoomWeapons(next.length >= selectable.length ? null : next);
+      }
+    });
+  });
+}
+$("btnWepAll").addEventListener("click", () => emitRoomWeapons(null, false));
+$("btnInfAmmo").addEventListener("click", () => emitRoomWeapons(S.weapons.allowed, !S.weapons.infAmmo));
 
 document.querySelectorAll("button").forEach((b) => b.addEventListener("mouseenter", () => audio.uiHover()));
 
@@ -1140,6 +1202,7 @@ function sendJoinRequest(name) {
     S.roundKills = [];
     renderKillCards();
     if (r.bots) S.bots = { count: r.bots.count, max: r.bots.max };
+    if (r.weapons) S.weapons = { allowed: r.weapons.allowed, infAmmo: !!r.weapons.infAmmo };
     if (r.tdm) onTdm(r.tdm);
     if (r.duel) onDuel(r.duel);
     if (r.bomb) onBomb(r.bomb);
@@ -1175,6 +1238,14 @@ function connect(name) {
   socket.on("spawn", onSpawnEvt);
   socket.on("you", (d) => { applySpawn(d); audio.chime("spawn"); });
   socket.on("forceWep", (d) => { if (d && d.w && WEAPONS[d.w]) setWeapon(d.w, true); });
+  socket.on("weapons:sync", (d) => {
+    if (!d || d.mode !== S.mode) return;
+    S.weapons = { allowed: d.allowed, infAmmo: !!d.infAmmo };
+    renderPauseWeaponsUI();
+    buildSlots();
+    updateHUD();
+    if (S.buyModalOpen) renderBuyModal();
+  });
   socket.on("leave", (d) => { removeRemote(d.id); voice.removePeer(d.id); });
   socket.on("shot", onShot);
   socket.on("melee", onMelee);
@@ -1821,6 +1892,7 @@ function enterGame() {
   resetPlayBtn();
   syncFactionCrest();
   renderPauseBotsUI();
+  renderPauseWeaponsUI();
   if (isTeamMode(S.mode)) updateMatchHud();
   updateVoiceUI();
   requestLock();
@@ -2185,14 +2257,23 @@ function renderScoreboard() {
 //  weapons (local)
 // ----------------------------------------------------------------------------
 function availWeapons() {
-  return S.hasBomb ? WEAPON_ORDER : WEAPON_ORDER.filter((id) => id !== "c4");
+  const allowed = S.weapons && S.weapons.allowed;
+  return WEAPON_ORDER.filter((id) => {
+    if (id === "c4") return S.hasBomb;
+    return !allowed || allowed.includes(id);
+  });
 }
 function weaponForSlot(n) {
   return availWeapons().find((id) => WEAPONS[id].slot === n);
 }
 function setWeapon(id, silent) {
+  const avail = availWeapons();
   if (id === "c4" && !S.hasBomb) return;
-  if (!WEAPONS[id]) id = "ak47";
+  if (!WEAPONS[id]) id = avail[0] || "ak47";
+  if (!avail.includes(id)) {
+    if (!silent) return;
+    id = avail[0] || "ak47";
+  }
   if (!silent && P.wep === id) return;
   if (!silent) {
     if (P.wep !== "c4") P.prevWep = P.wep;
@@ -2212,7 +2293,8 @@ function cycleWeapon(dir) {
 }
 function startReload() {
   const w = WEAPONS[P.wep], am = P.ammo[P.wep];
-  if (w.melee || w.utility || P.reloading || am.mag >= w.mag || am.res <= 0 || !P.alive) return;
+  const hasRes = am.res > 0 || (S.weapons && S.weapons.infAmmo);
+  if (w.melee || w.utility || P.reloading || am.mag >= w.mag || !hasRes || !P.alive) return;
   P.reloading = true; P.reloadEnd = performance.now() / 1000 + w.reload; P.zoom = 0;
   viewModel.startReload(w.reload); audio.reload(w.reload);
   if (socket) socket.emit("reload");
@@ -2402,7 +2484,7 @@ function tryFire(now) {
     }
   }
   if (w.unscopeOnFire) { P.zoom = 0; P.nextFire = now + w.interval; }
-  if (am.mag <= 0 && am.res > 0) setTimeout(() => { if (P.alive && P.ammo[P.wep].mag <= 0) startReload(); }, 250);
+  if (am.mag <= 0 && (am.res > 0 || (S.weapons && S.weapons.infAmmo))) setTimeout(() => { if (P.alive && P.ammo[P.wep].mag <= 0) startReload(); }, 250);
   updateHUD();
   return true;
 }
@@ -2510,7 +2592,7 @@ window.addEventListener("keydown", (e) => {
     const id = weaponForSlot(n);
     if (id && P.alive) setWeapon(id);
   }
-  if (e.code === "KeyX" && P.alive) setWeapon("drone");
+  if (e.code === "KeyX" && P.alive && availWeapons().includes("drone")) setWeapon("drone");
   if (e.code === "KeyR" && P.alive) startReload();
   if (e.code === "KeyQ" && P.alive) setWeapon(P.prevWep);
   if (e.code === "KeyG" && P.alive && S.mode === "bomb" && S.hasBomb) {
@@ -2672,8 +2754,14 @@ function updateLocal(dt) {
   const now = performance.now() / 1000;
   if (P.reloading && now >= P.reloadEnd) {
     const am = P.ammo[P.wep];
-    const take = Math.min(w.mag - am.mag, am.res);
-    am.mag += take; am.res -= take; P.reloading = false;
+    if (S.weapons && S.weapons.infAmmo) {
+      am.mag = w.mag;
+      am.res = Math.max(am.res, w.reserve);
+    } else {
+      const take = Math.min(w.mag - am.mag, am.res);
+      am.mag += take; am.res -= take;
+    }
+    P.reloading = false;
     updateHUD();
   }
 
@@ -2839,7 +2927,7 @@ function updateHUD(force) {
 
   const w = WEAPONS[P.wep], am = P.ammo[P.wep];
   setText("ammoMag", w.melee ? "∞" : w.utility ? "C4" : String(am.mag));
-  setText("ammoRes", (w.melee || w.utility) ? "" : String(am.res));
+  setText("ammoRes", (w.melee || w.utility) ? "" : (S.weapons && S.weapons.infAmmo ? "∞" : String(am.res)));
   setText("wepName", w.name + (P.reloading ? " • RELOADING" : w.utility ? " • HOLD [E] ON SITE" : ""));
   $("ammoBox").classList.toggle("low", !w.melee && !w.utility && am.mag <= Math.ceil(w.mag * 0.25));
   if (force) buildSlots();
